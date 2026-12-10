@@ -7560,18 +7560,30 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return result;
         }
         if gpu_a != gpu_b {
-            if let (Some(bar0_a), Some(bar1_a), Some(bar0_b), Some(bar1_b)) = (
+            // Honest-off (Q122): a cross-GPU NV50_P2P alloc succeeds only when
+            // peer mailbox setup actually established a link. When setup yields
+            // None (no CPU-RM LiveEngine pair serves these GPUs — e.g. every
+            // GSP-RM GPU such as TU104), fail with NOT_SUPPORTED instead of
+            // returning OK with the caller's masks left unwritten.
+            let setup = match (
                 self.gpus.bar0_phys(gpu_a),
                 self.gpus.bar1_phys(gpu_a),
                 self.gpus.bar0_phys(gpu_b),
                 self.gpus.bar1_phys(gpu_b),
             ) {
-                if let Some((peer_a, peer_b)) = self
+                (Some(bar0_a), Some(bar1_a), Some(bar0_b), Some(bar1_b)) => self
                     .engine
-                    .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
-                {
+                    .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b),
+                _ => None,
+            };
+            match setup {
+                Some((peer_a, peer_b)) => {
                     put(params, 8, 1u32 << peer_a);
                     put(params, 12, 1u32 << peer_b);
+                }
+                None => {
+                    self.classes.remove(object.client, object.handle);
+                    return status::NOT_SUPPORTED;
                 }
             }
         }

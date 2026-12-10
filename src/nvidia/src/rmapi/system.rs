@@ -483,6 +483,23 @@ impl SystemView for GpuTable {
     fn force_p2p(&self) -> u32 {
         self.force_p2p
     }
+    fn p2p_peer_supported(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        // The NV50_P2P mailbox is programmed by the CPU-RM LiveEngine pool;
+        // a GPU served by GSP-RM has no peer setup path (Q114 audit), so
+        // PCIe P2P is supported only when both GPUs carry facts and
+        // neither is GSP-RM.
+        let facts_of = |id: u32| {
+            self.gpus
+                .iter()
+                .flatten()
+                .find(|g| g.card.gpu_id == id)
+                .and_then(|g| g.facts.as_ref())
+        };
+        match (facts_of(gpu_a), facts_of(gpu_b)) {
+            (Some(a), Some(b)) => !a.is_gsp_rm() && !b.is_gsp_rm(),
+            _ => false,
+        }
+    }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
             .gpus

@@ -766,6 +766,15 @@ pub trait SystemView {
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
     }
+    /// Whether PCIe peer machinery exists for this GPU pair: the NV50_P2P
+    /// mailbox setup can only succeed where a CPU-RM LiveEngine serves both
+    /// GPUs. GSP-RM GPUs (TU104 and later) have no peer setup path in this
+    /// driver, so caps must not claim PCIe P2P for them (honest-off, Q122).
+    /// The default preserves the historical claim; the live table overrides
+    /// it with the per-GPU facts.
+    fn p2p_peer_supported(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+        true
+    }
     /// System properties +0x6c, +0x6d and +0x6e, which select the fabric status of 0x136.
     fn fabric(&self) -> [bool; 3] {
         [false; 3]
@@ -1025,7 +1034,12 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             for (i, &b) in NVLINK_STATUS.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
-        } else {
+        } else if (0..raw_count).all(|a| {
+            (0..raw_count).all(|b| {
+                let (id_a, id_b) = (get(params, 4 * a), get(params, 4 * b));
+                id_a == id_b || system.p2p_peer_supported(id_a, id_b)
+            })
+        }) {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
             // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
@@ -1041,6 +1055,11 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             for (i, &b) in PEER_STATUS.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
+        } else {
+            // Honest-off (Q122): no PCIe peer machinery serves this GPU set
+            // (e.g. GSP-RM GPUs such as TU104, where mailbox setup always
+            // yields None), so claim no peer caps at all instead of 0x47.
+            put(params, 0x84, 0);
         }
     }
     // 0x12b (`NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`, 8348 bytes): fill busPeerIds (+0x9c)
@@ -1054,7 +1073,8 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 let id_a = get(params, 4 * a);
                 for b in 0..raw_count {
                     let id_b = get(params, 4 * b);
-                    if id_a != id_b {
+                    // Honest-off (Q122): unsupported pairs keep BUS_INVALID_PEER.
+                    if id_a != id_b && system.p2p_peer_supported(id_a, id_b) {
                         put(params, 0x9c + 4 * (a * MAX_GPUS + b), 0);
                     }
                 }
@@ -1310,7 +1330,7 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                     put(params, 72 + 4 * idx, 0x1b);
                     put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
                     put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
-                } else {
+                } else if system.p2p_peer_supported(id_a, id_b) {
                     let peer_caps = 0x47
                         | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
                             P2P_CAPS_ATOMICS_SUPPORTED
@@ -1318,6 +1338,9 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                             0
                         };
                     put(params, 72 + 4 * idx, peer_caps);
+                } else {
+                    // Honest-off (Q122): no peer machinery for this pair;
+                    // the entry was already zeroed above and stays 0.
                 }
             }
         }
@@ -1926,6 +1949,67 @@ pub(crate) mod tests {
         assert_eq!(get(&mat, 72 + 4), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 8), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
+    }
+
+    #[test]
+    fn p2p_get_caps_v2_and_matrix_honest_off_without_peer_machinery() {
+        // Q122 honest-off: a GPU pair with no peer machinery (the GSP-RM /
+        // TU104 shape, where mailbox setup always yields None) must not be
+        // claimed as PCIe P2P: caps word 0, matrix peer entries 0, and the
+        // 0x12b busPeerIds stay BUS_INVALID_PEER. Loopback stays 0x67.
+        struct TwoGpusNoPeer;
+        impl SystemView for TwoGpusNoPeer {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                let ids = [0x0100, 0x0200];
+                ids.get(i).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: i as u32,
+                    device_instance: i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn p2p_peer_supported(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+                false
+            }
+        }
+        let mut buf = [0u8; 176];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&TwoGpusNoPeer, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0);
+        assert!(buf[0x90..0x9c].iter().all(|&b| b == 0));
+
+        let mut big = [0u8; 8348];
+        put(&mut big, 0, 0x0100);
+        put(&mut big, 4, 0x0200);
+        put(&mut big, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&TwoGpusNoPeer, &mut big), status::OK);
+        assert_eq!(get(&big, 0x84), 0);
+        // busPeerIds (0x9c + 4*(a*32+b)) stay INVALID_ID for both directions.
+        assert_eq!(get(&big, 0x9c + 4), INVALID_ID);
+        assert_eq!(get(&big, 0x9c + 4 * 32), INVALID_ID);
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 4, 0);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(p2p_caps_matrix(&TwoGpusNoPeer, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72), 0x67); // (0,0) loopback unchanged
+        assert_eq!(get(&mat, 72 + 4), 0); // (0,1) honest-off
+        assert_eq!(get(&mat, 72 + 4 * 8), 0); // (1,0) honest-off
+        assert_eq!(get(&mat, 72 + 4 * 9), 0x67); // (1,1) loopback unchanged
     }
 
     #[test]

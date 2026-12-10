@@ -1952,13 +1952,16 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         status::INVALID_ARGUMENT.0
     );
 
-    // Valid NV50_P2P alloc across GPU 0 and GPU 1 -> OK + output words initialized.
+    // Q122 honest-off: this node's engine has no mailbox setup (the trait
+    // default yields None), so a cross-GPU NV50_P2P alloc fails with
+    // NOT_SUPPORTED (0x56) instead of the pre-Q122 silent OK with unwritten
+    // masks. The output words are still initialized before the failure.
     let mut p2p = [0u8; 72];
     p2p[0..4].copy_from_slice(&0x50u32.to_le_bytes());
     p2p[4..8].copy_from_slice(&0x51u32.to_le_bytes());
     assert_eq!(
         alloc(&mut node, client, client, 0x5001, CLASS_P2P, &mut p2p).0,
-        0
+        status::NOT_SUPPORTED.0
     );
     assert_eq!(
         u32::from_le_bytes(p2p[40..44].try_into().unwrap()),
@@ -1969,19 +1972,28 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         u32::MAX
     );
 
-    // Duplicate pair (even reversed) on same client -> INVALID_ARGUMENT (0x1f).
+    // The failed alloc registered no link: the reversed pair is not a
+    // duplicate either — it fails the same honest way.
     let mut rev = [0u8; 72];
     rev[0..4].copy_from_slice(&0x51u32.to_le_bytes());
     rev[4..8].copy_from_slice(&0x50u32.to_le_bytes());
     assert_eq!(
         alloc(&mut node, client, client, 0x5002, CLASS_P2P, &mut rev).0,
-        status::INVALID_ARGUMENT.0
+        status::NOT_SUPPORTED.0
     );
 
-    // Free and re-allocate succeeds.
+    // A same-GPU NV50_P2P alloc needs no mailbox and still succeeds;
+    // free and re-allocate succeeds.
+    let mut selfp = [0u8; 72];
+    selfp[0..4].copy_from_slice(&0x50u32.to_le_bytes());
+    selfp[4..8].copy_from_slice(&0x50u32.to_le_bytes());
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5001, CLASS_P2P, &mut selfp).0,
+        0
+    );
     assert_eq!(free(&mut node, client, client, 0x5001), 0);
     assert_eq!(
-        alloc(&mut node, client, client, 0x5002, CLASS_P2P, &mut rev).0,
+        alloc(&mut node, client, client, 0x5002, CLASS_P2P, &mut selfp).0,
         0
     );
 }
