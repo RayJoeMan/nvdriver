@@ -770,10 +770,12 @@ pub trait SystemView {
     /// mailbox setup can only succeed where a CPU-RM LiveEngine serves both
     /// GPUs. GSP-RM GPUs (TU104 and later) have no peer setup path in this
     /// driver, so caps must not claim PCIe P2P for them (honest-off, Q122).
-    /// The default preserves the historical claim; the live table overrides
-    /// it with the per-GPU facts.
+    /// Fail-closed contract (PR #1259 amendment): the default is `false` --
+    /// no PCIe peer support is claimed for a pair unless an implementor
+    /// with real peer machinery opts in explicitly by overriding this
+    /// method. The live table overrides it with the per-GPU facts.
     fn p2p_peer_supported(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
-        true
+        false
     }
     /// System properties +0x6c, +0x6d and +0x6e, which select the fabric status of 0x136.
     fn fabric(&self) -> [bool; 3] {
@@ -1880,6 +1882,12 @@ pub(crate) mod tests {
             fn imex_channel_count(&self) -> u32 {
                 0
             }
+            // Fail-closed suite: this mock models a peer-capable CPU-RM
+            // BAR1 pair, so it opts in to the peer claim explicitly
+            // instead of inheriting it from the trait default.
+            fn p2p_peer_supported(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+                true
+            }
         }
         let mut buf = [0u8; 176];
         put(&mut buf, 0, 0x0100);
@@ -1930,6 +1938,10 @@ pub(crate) mod tests {
             }
             fn force_p2p(&self) -> u32 {
                 0x211
+            }
+            // Fail-closed suite: explicit opt-in, as in TwoGpus above.
+            fn p2p_peer_supported(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+                true
             }
         }
         let mut buf = [0u8; 176];
@@ -2010,6 +2022,238 @@ pub(crate) mod tests {
         assert_eq!(get(&mat, 72 + 4), 0); // (0,1) honest-off
         assert_eq!(get(&mat, 72 + 4 * 8), 0); // (1,0) honest-off
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67); // (1,1) loopback unchanged
+    }
+
+
+    // ---- Fail-closed regression suite (PR #1259 amendment) ----
+    // The SystemView::p2p_peer_supported trait default must be
+    // fail-closed: a view that says nothing about peer machinery must
+    // claim NO PCIe peer support. These tests pin that contract.
+
+    #[test]
+    fn p2p_fail_closed_default_silent_view_claims_no_peer() {
+        // Test A (default-silent): two attached GPUs, NO override of
+        // p2p_peer_supported. The inherited default alone decides the
+        // claim, so this test fails while the default is `true` and
+        // passes once it is fail-closed (`false`).
+        struct TwoGpusSilent;
+        impl SystemView for TwoGpusSilent {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                let ids = [0x0100, 0x0200];
+                ids.get(i).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: i as u32,
+                    device_instance: i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+        }
+        let mut buf = [0u8; 176];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&TwoGpusSilent, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0);
+        assert!(buf[0x90..0x9c].iter().all(|&b| b == 0));
+
+        let mut big = [0u8; 8348];
+        put(&mut big, 0, 0x0100);
+        put(&mut big, 4, 0x0200);
+        put(&mut big, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&TwoGpusSilent, &mut big), status::OK);
+        assert_eq!(get(&big, 0x84), 0);
+        // busPeerIds stay BUS_INVALID_PEER for both directions.
+        assert_eq!(get(&big, 0x9c + 4), INVALID_ID);
+        assert_eq!(get(&big, 0x9c + 4 * 32), INVALID_ID);
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 4, 0);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(p2p_caps_matrix(&TwoGpusSilent, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72), 0x67); // (0,0) loopback unchanged
+        assert_eq!(get(&mat, 72 + 4), 0); // (0,1) no peer claim
+        assert_eq!(get(&mat, 72 + 4 * 8), 0); // (1,0) no peer claim
+        assert_eq!(get(&mat, 72 + 4 * 9), 0x67); // (1,1) loopback unchanged
+    }
+
+    #[test]
+    fn p2p_fail_closed_mixed_pair_claims_no_peer() {
+        // Test B (mixed pair): support is claimed for exactly one
+        // direction of the pair; the other direction is silent. The
+        // caps gate is per-pair AND (0x47 requires every ordered pair),
+        // so the aggregate caps word must claim NO support, and only
+        // the explicitly supported direction may appear in the
+        // busPeerIds / matrix peer entries.
+        struct MixedPeer;
+        impl SystemView for MixedPeer {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                let ids = [0x0100, 0x0200];
+                ids.get(i).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: i as u32,
+                    device_instance: i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn p2p_peer_supported(&self, gpu_a: u32, gpu_b: u32) -> bool {
+                gpu_a == 0x0100 && gpu_b == 0x0200
+            }
+        }
+        let mut big = [0u8; 8348];
+        put(&mut big, 0, 0x0100);
+        put(&mut big, 4, 0x0200);
+        put(&mut big, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&MixedPeer, &mut big), status::OK);
+        assert_eq!(get(&big, 0x84), 0); // AND gate: no aggregate claim
+        assert_eq!(get(&big, 0x9c + 4), 0); // (0,1) supported direction
+        assert_eq!(get(&big, 0x9c + 4 * 32), INVALID_ID); // (1,0) silent
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 4, 0);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(p2p_caps_matrix(&MixedPeer, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72), 0x67);
+        assert_eq!(get(&mat, 72 + 4), 0x47); // (0,1) supported direction
+        assert_eq!(get(&mat, 72 + 4 * 8), 0); // (1,0) silent direction
+        assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
+    }
+
+    #[test]
+    fn p2p_fail_closed_no_peer_attempts_leave_no_residue() {
+        // Test C (failure cleanup): repeated caps/matrix attempts
+        // against a no-peer view produce identical, claim-free output
+        // every time -- no caps or matrix residue appears between
+        // attempts. (The NV50_P2P alloc failure itself -- NOT_SUPPORTED
+        // with no link registered -- is exercised in gpu_tests.rs,
+        // whose harness owns the alloc path; the SystemView harness
+        // here pins the caps/matrix side of the same contract.)
+        struct TwoGpusNoPeerFc;
+        impl SystemView for TwoGpusNoPeerFc {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                let ids = [0x0100, 0x0200];
+                ids.get(i).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: i as u32,
+                    device_instance: i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn p2p_peer_supported(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+                false
+            }
+        }
+        let attempt = || {
+            let mut big = [0u8; 8348];
+            put(&mut big, 0, 0x0100);
+            put(&mut big, 4, 0x0200);
+            put(&mut big, 0x80, 2);
+            assert_eq!(p2p_get_caps_v2(&TwoGpusNoPeerFc, &mut big), status::OK);
+            let mut mat = [0u8; 1352];
+            put(&mut mat, 0, 2);
+            put(&mut mat, 4, 0);
+            put(&mut mat, 8, 0x0100);
+            put(&mut mat, 12, 0x0200);
+            assert_eq!(p2p_caps_matrix(&TwoGpusNoPeerFc, &mut mat), status::OK);
+            (big, mat)
+        };
+        let (big1, mat1) = attempt();
+        let (big2, mat2) = attempt();
+        for big in [&big1, &big2] {
+            assert_eq!(get(big, 0x84), 0);
+            assert_eq!(get(big, 0x9c + 4), INVALID_ID);
+            assert_eq!(get(big, 0x9c + 4 * 32), INVALID_ID);
+        }
+        for mat in [&mat1, &mat2] {
+            assert_eq!(get(mat, 72 + 4), 0);
+            assert_eq!(get(mat, 72 + 4 * 8), 0);
+        }
+        assert_eq!(big1, big2);
+        assert_eq!(mat1, mat2);
+    }
+
+    #[test]
+    fn p2p_fail_closed_gpu_table_missing_facts_claim_no_peer() {
+        // Test D (production view): GpuTable already overrides the
+        // gate with per-GPU facts; pin that missing facts -- for both
+        // GPUs, or for either side of the pair -- claim no support.
+        use crate::rmapi::gpu::GpuFacts;
+        use crate::rmapi::system::{Gpu, GpuTable};
+        use nv_rs_abi::{CardInfo, PciInfo};
+        let card = |bus: u8, minor: u32| CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id: 0x1db5,
+            },
+            gpu_id: u32::from(bus) << 8,
+            interrupt_line: 0,
+            reg_address: 0,
+            reg_size: 0,
+            fb_address: 0,
+            fb_size: 0,
+            minor_number: minor,
+            dev_name: [0; 10],
+        };
+        let gpu = |bus: u8, minor: u32, facts: Option<GpuFacts>| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts,
+            opens: 0,
+        };
+        // Both GPUs present, neither carries facts.
+        let mut table = GpuTable::new();
+        assert_eq!(table.add(gpu(0x01, 0, None)), Ok(0));
+        assert_eq!(table.add(gpu(0x02, 1, None)), Ok(1));
+        assert!(!table.p2p_peer_supported(0x0100, 0x0200));
+        assert!(!table.p2p_peer_supported(0x0200, 0x0100));
+        assert!(!table.p2p_peer_supported(0x0100, 0x9999));
+        // One side carries (non-GSP) facts, the other side is missing.
+        let mut table = GpuTable::new();
+        let facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+        assert_eq!(table.add(gpu(0x01, 0, Some(facts))), Ok(0));
+        assert_eq!(table.add(gpu(0x02, 1, None)), Ok(1));
+        assert!(!table.p2p_peer_supported(0x0100, 0x0200));
+        assert!(!table.p2p_peer_supported(0x0200, 0x0100));
     }
 
     #[test]
