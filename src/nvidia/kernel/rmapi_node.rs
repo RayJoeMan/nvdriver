@@ -1289,6 +1289,16 @@ pub(crate) unsafe fn ga10x_p2p_release(local: u32, remote: u32) {
                 eb.slots[pb as usize] = Ga10xP2pSlot::EMPTY;
             }
         }
+        // Reclaim a GPU's table entry once its last slot is freed, so a
+        // removed GPU's id cannot permanently consume one of the table's
+        // entries against a later, different GPU.
+        for gpu in [local, remote] {
+            if let Some(e) = ga10x_p2p_entry(gpu) {
+                if e.slots.iter().all(|s| s.remote_gpu_id == 0) {
+                    e.gpu_id = 0;
+                }
+            }
+        }
     }
 }
 
