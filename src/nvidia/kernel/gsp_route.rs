@@ -12346,7 +12346,10 @@ fn ga10x_setup_p2p_mailbox_one_way(
         tag as u32,
         u32::from(back == tag),
     );
-    true
+    // The readback is the only confirmation the tag landed (the register
+    // writes return no status): a mismatch fails the direction, so the
+    // caller never hands out a peer_id for a mailbox whose tag is wrong.
+    back == tag
 }
 
 /// Q156: programs the PCIe P2P mailbox between two GA10x GPUs run by GSP-RM, mirroring
@@ -12365,23 +12368,38 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
     peer_local: u8,
     peer_remote: u8,
 ) -> bool {
+    let mut hshub_programmed = false;
     for (gpu, peer) in [(local, peer_local), (remote, peer_remote)] {
         let mut p = [0u8; fw::LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG];
-        if fw::encode_hshub_peer_conn_config(&mut p, 0, 0, 1u32 << peer).is_err() {
-            return false;
-        }
-        match ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, &mut p) {
-            Some(0) => {}
-            other => {
-                trace(
-                    b"Q156 P2P HSHUB_PEER_CONN_CONFIG failed (gpu, peer, status, issued)\0",
-                    gpu,
-                    u32::from(peer),
-                    other.unwrap_or(0xffff_ffff),
-                    u32::from(other.is_some()),
-                );
-                return false;
+        let failed = if fw::encode_hshub_peer_conn_config(&mut p, 0, 0, 1u32 << peer).is_err() {
+            true
+        } else {
+            match ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, &mut p) {
+                Some(0) => {
+                    hshub_programmed = true;
+                    false
+                }
+                other => {
+                    trace(
+                        b"Q156 P2P HSHUB_PEER_CONN_CONFIG failed (gpu, peer, status, issued)\0",
+                        gpu,
+                        u32::from(peer),
+                        other.unwrap_or(0xffff_ffff),
+                        u32::from(other.is_some()),
+                    );
+                    true
+                }
             }
+        };
+        if failed {
+            // A failure after the first GPU accepted its configuration must not
+            // leave that GPU's HSHUB peer programmed with no owner: unwind the
+            // pair (best effort) before reporting failure, as the one-way
+            // failure path below already does.
+            if hshub_programmed {
+                ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
+            }
+            return false;
         }
     }
     if ga10x_setup_p2p_mailbox_one_way(local, bar0_local, remote, bar0_remote, peer_local, peer_remote)
