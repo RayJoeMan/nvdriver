@@ -1191,6 +1191,20 @@ pub(crate) unsafe fn ga10x_p2p_peer_id_for(local: u32, remote: u32) -> Option<u8
         .map(|idx| idx as u8)
 }
 
+/// Q156: clears `gpu`'s GA10x pair-table entry if every slot in it is empty,
+/// returning the entry to the free pool. Shared by the release path (once the
+/// last slot is freed) and by `ga10x_p2p_setup`'s failure paths, where an
+/// entry claimed by a failed first acquisition would otherwise stay claimed
+/// forever: entries holding live slots are untouched by construction.
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_reclaim_empty(gpu: u32) {
+    if let Some(e) = ga10x_p2p_entry(gpu) {
+        if e.slots.iter().all(|s| s.remote_gpu_id == 0) {
+            e.gpu_id = 0;
+        }
+    }
+}
+
 /// Q156: allocates (or refcounts) the GA10x pair (`local`, `remote`) and programs
 /// its mailbox through GSP-RM (`gsp_route::ga10x_setup_p2p_mailbox`), returning
 /// `(peer_local, peer_remote)`. Mirrors `LiveEnginePool::setup_p2p_mailbox`'s
@@ -1222,15 +1236,38 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
         let gpus = &(&*ptr).gpus;
         let bar0_l = gpus.bar0_phys(local)?;
         let bar0_r = gpus.bar0_phys(remote)?;
-        let pa = {
-            let e = ga10x_p2p_entry_or_new(local)?;
-            e.slots.iter().position(|s| s.remote_gpu_id == 0)? as u8
+        let claimed: Option<(u8, u8)> = 'claim: {
+            let pa = {
+                let Some(e) = ga10x_p2p_entry_or_new(local) else {
+                    break 'claim None;
+                };
+                let Some(i) = e.slots.iter().position(|s| s.remote_gpu_id == 0) else {
+                    break 'claim None;
+                };
+                i as u8
+            };
+            let pb = {
+                let Some(e) = ga10x_p2p_entry_or_new(remote) else {
+                    break 'claim None;
+                };
+                let Some(i) = e.slots.iter().position(|s| s.remote_gpu_id == 0) else {
+                    break 'claim None;
+                };
+                i as u8
+            };
+            Some((pa, pb))
         };
-        let pb = {
-            let e = ga10x_p2p_entry_or_new(remote)?;
-            e.slots.iter().position(|s| s.remote_gpu_id == 0)? as u8
+        let Some((pa, pb)) = claimed else {
+            // A failed first acquisition must not consume shared table
+            // capacity: reclaim any entry this call claimed but left empty
+            // (the same reclaim the release path performs).
+            ga10x_p2p_reclaim_empty(local);
+            ga10x_p2p_reclaim_empty(remote);
+            return None;
         };
         if !crate::gsp_route::ga10x_setup_p2p_mailbox(local, bar0_l, remote, bar0_r, pa, pb) {
+            ga10x_p2p_reclaim_empty(local);
+            ga10x_p2p_reclaim_empty(remote);
             return None;
         }
         let ea = ga10x_p2p_entry(local)?;
@@ -1293,11 +1330,7 @@ pub(crate) unsafe fn ga10x_p2p_release(local: u32, remote: u32) {
         // removed GPU's id cannot permanently consume one of the table's
         // entries against a later, different GPU.
         for gpu in [local, remote] {
-            if let Some(e) = ga10x_p2p_entry(gpu) {
-                if e.slots.iter().all(|s| s.remote_gpu_id == 0) {
-                    e.gpu_id = 0;
-                }
-            }
+            ga10x_p2p_reclaim_empty(gpu);
         }
     }
 }
