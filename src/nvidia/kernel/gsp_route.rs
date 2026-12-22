@@ -12368,17 +12368,19 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
     peer_local: u8,
     peer_remote: u8,
 ) -> bool {
-    let mut hshub_programmed = false;
+    let mut hshub_issued = false;
     for (gpu, peer) in [(local, peer_local), (remote, peer_remote)] {
         let mut p = [0u8; fw::LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG];
         let failed = if fw::encode_hshub_peer_conn_config(&mut p, 0, 0, 1u32 << peer).is_err() {
             true
         } else {
+            // The control counts as issued from the moment it is sent: a
+            // post-publication error or timeout (where `rm_control` drops the
+            // published flag and returns `None`) must still unwind, because
+            // the GPU may already have accepted the configuration.
+            hshub_issued = true;
             match ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, &mut p) {
-                Some(0) => {
-                    hshub_programmed = true;
-                    false
-                }
+                Some(0) => false,
                 other => {
                     trace(
                         b"Q156 P2P HSHUB_PEER_CONN_CONFIG failed (gpu, peer, status, issued)\0",
@@ -12396,7 +12398,7 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
             // leave that GPU's HSHUB peer programmed with no owner: unwind the
             // pair (best effort) before reporting failure, as the one-way
             // failure path below already does.
-            if hshub_programmed {
+            if hshub_issued {
                 ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
             }
             return false;
