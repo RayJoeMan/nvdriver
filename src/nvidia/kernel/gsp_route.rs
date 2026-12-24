@@ -12414,7 +12414,7 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
             // pair (best effort) before reporting failure, as the one-way
             // failure path below already does.
             if hshub_issued {
-                ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
+                let _ = ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
             }
             return false;
         }
@@ -12424,7 +12424,7 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
     {
         return true;
     }
-    ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
+    let _ = ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
     false
 }
 
@@ -12435,7 +12435,15 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
 /// parallels: statuses are traced, not propagated (the pair state is freed by the
 /// caller regardless).
 #[inline(never)]
-pub(crate) fn ga10x_teardown_p2p_mailbox(local: u32, peer_local: u8, remote: u32, peer_remote: u8) {
+pub(crate) fn ga10x_teardown_p2p_mailbox(local: u32, peer_local: u8, remote: u32, peer_remote: u8) -> bool {
+    // JoshyDo PR #1367 item 4: teardown success is now REPORTED, not just
+    // traced. It counts only when every control was issued and returned
+    // NV_OK on both GPUs; the caller (`ga10x_p2p_release`) retries a failed
+    // teardown a bounded number of times and keeps the pair state when it
+    // still fails, instead of freeing the slots and leaking the programmed
+    // mailbox. (Setup-failure unwind callers stay best-effort and ignore
+    // the result, as before.)
+    let mut ok = true;
     for (gpu, peer) in [(local, peer_local), (remote, peer_remote)] {
         let mut p = [0u8; fw::LEN_INTERNAL_BUS_DESTROY_P2P_MAILBOX];
         if fw::encode_p2p_mailbox_destroy(&mut p, u32::from(peer), GA10X_P2P_NEED_WAR_BUG999673)
@@ -12449,12 +12457,18 @@ pub(crate) fn ga10x_teardown_p2p_mailbox(local: u32, peer_local: u8, remote: u32
                 st.unwrap_or(0xffff_ffff),
                 u32::from(st.is_some()),
             );
+            ok &= st == Some(0);
+        } else {
+            ok = false;
         }
         let mut h = [0u8; fw::LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG];
         if fw::encode_hshub_peer_conn_config(&mut h, 0, 1u32 << peer, 0).is_ok() {
-            let _ = ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, &mut h);
+            ok &= ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, &mut h) == Some(0);
+        } else {
+            ok = false;
         }
     }
+    ok
 }
 
 /// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)
