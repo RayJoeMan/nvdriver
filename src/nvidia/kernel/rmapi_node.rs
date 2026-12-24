@@ -1099,11 +1099,49 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         // mailbox is programmed through GSP-RM controls
         // (`gsp_route::ga10x_setup_p2p_mailbox`). A failed setup returns `None`:
         // no peer_id is handed out for an unprogrammed pair.
-        if crate::gsp_route::ga10x_gpu(local_gpu) && crate::gsp_route::ga10x_gpu(remote_gpu) {
+        if crate::gsp_route::ga10x_p2p_gpu(local_gpu) && crate::gsp_route::ga10x_p2p_gpu(remote_gpu) {
+            // JoshyDo PR #1367 item 3: this is UVM's entry point (its map
+            // paths in `uvm_node` / `uvm_interface_ffi`); UVM itself holds
+            // no reference, so take the sticky UVM reference on its behalf
+            // before handing out the peer_id. It is dropped only by
+            // `ga10x_p2p_release_uvm` from UVM's teardown, so freeing the
+            // P2P object can no longer tear the mailbox down under live
+            // UVM peer PTEs, and the peer_id cannot outlive the pair: a
+            // deferred teardown runs the moment both references are gone.
             if let Some(peer_a) = ga10x_p2p_peer_id_for(local_gpu, remote_gpu) {
+                for (gpu, peer) in [(local_gpu, remote_gpu), (remote_gpu, local_gpu)] {
+                    if let Some(e) = ga10x_p2p_entry(gpu) {
+                        if let Some(slot) = e
+                            .slots
+                            .iter_mut()
+                            .find(|sl| sl.remote_gpu_id == peer && sl.refcount > 0)
+                        {
+                            if slot.uvm_refcount == 0 {
+                                slot.uvm_refcount = 1;
+                            }
+                            // Reuse after a deferred teardown revives the pair.
+                            slot.teardown_pending = false;
+                        }
+                    }
+                }
                 return Some(peer_a);
             }
-            return ga10x_p2p_setup(local_gpu, remote_gpu).map(|(peer_a, _)| peer_a);
+            let pair = ga10x_p2p_setup(local_gpu, remote_gpu)?;
+            // Transfer the setup's single reference to UVM: the pair is now
+            // held by `uvm_refcount` alone until UVM teardown.
+            for (gpu, peer) in [(local_gpu, remote_gpu), (remote_gpu, local_gpu)] {
+                if let Some(e) = ga10x_p2p_entry(gpu) {
+                    if let Some(slot) = e
+                        .slots
+                        .iter_mut()
+                        .find(|sl| sl.remote_gpu_id == peer && sl.refcount > 0)
+                    {
+                        slot.refcount = 0;
+                        slot.uvm_refcount = 1;
+                    }
+                }
+            }
+            return Some(pair.0);
         }
         None
     }
@@ -1117,7 +1155,21 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
 struct Ga10xP2pSlot {
     remote_gpu_id: u32,
     remote_peer_id: u8,
+    /// References held by P2P objects (the construct/free path in `gpu.rs`).
     refcount: u32,
+    /// JoshyDo PR #1367 item 3: sticky reference held by UVM peer mappings.
+    /// `ensure_p2p_peer_id` (called from UVM's map paths, which take no
+    /// reference of their own) sets this to 1 on first UVM use; it is
+    /// dropped only by `ga10x_p2p_release_uvm`, reached from UVM's own
+    /// p2p-object/device teardown. While it is non-zero the object free
+    /// path must not tear the pair down: UVM PTEs encode the peer_id and
+    /// would break.
+    uvm_refcount: u32,
+    /// Item 4: the last reference dropped but the hardware teardown
+    /// failed (after the bounded retry); the slot is kept, peer_id not
+    /// handed out again, and the teardown is retried on the next
+    /// release/setup/teardown call for the pair.
+    teardown_pending: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1126,6 +1178,8 @@ impl Ga10xP2pSlot {
         remote_gpu_id: 0,
         remote_peer_id: 0,
         refcount: 0,
+        uvm_refcount: 0,
+        teardown_pending: false,
     };
 }
 
@@ -1187,7 +1241,9 @@ pub(crate) unsafe fn ga10x_p2p_peer_id_for(local: u32, remote: u32) -> Option<u8
     let e = ga10x_p2p_entry(local)?;
     e.slots
         .iter()
-        .position(|s| s.remote_gpu_id == remote && s.refcount > 0)
+        // A pair held only by UVM (`uvm_refcount`, item 3) is still live:
+        // its peer_id is exactly what UVM's PTEs encode.
+        .position(|s| s.remote_gpu_id == remote && (s.refcount > 0 || s.uvm_refcount > 0))
         .map(|idx| idx as u8)
 }
 
@@ -1218,8 +1274,29 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
         if local == 0 || remote == 0 || local == remote {
             return None;
         }
-        if !crate::gsp_route::ga10x_gpu(local) || !crate::gsp_route::ga10x_gpu(remote) {
+        if !crate::gsp_route::ga10x_p2p_gpu(local) || !crate::gsp_route::ga10x_p2p_gpu(remote) {
             return None;
+        }
+        // Item 4: a slot kept by a failed teardown blocks re-setup until a
+        // retry of the teardown succeeds; never program over a live mailbox.
+        if let Some(e) = ga10x_p2p_entry(local) {
+            if let Some(slot) = e
+                .slots
+                .iter()
+                .find(|sl| sl.remote_gpu_id == remote && sl.teardown_pending)
+                .copied()
+            {
+                let pa = e
+                    .slots
+                    .iter()
+                    .position(|sl| sl.remote_gpu_id == remote && sl.teardown_pending)
+                    .unwrap() as u8;
+                if ga10x_p2p_try_teardown(local, pa, remote, slot.remote_peer_id) {
+                    ga10x_p2p_free_slots(local, pa, remote, slot.remote_peer_id);
+                } else {
+                    return None;
+                }
+            }
         }
         if let Some(pa) = ga10x_p2p_peer_id_for(local, remote) {
             let pb = ga10x_p2p_peer_id_for(remote, local)?;
@@ -1275,25 +1352,98 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
             remote_gpu_id: remote,
             remote_peer_id: pb,
             refcount: 1,
+            uvm_refcount: 0,
+            teardown_pending: false,
         };
         let eb = ga10x_p2p_entry(remote)?;
         eb.slots[pb as usize] = Ga10xP2pSlot {
             remote_gpu_id: local,
             remote_peer_id: pa,
             refcount: 1,
+            uvm_refcount: 0,
+            teardown_pending: false,
         };
         Some((pa, pb))
     }
 }
 
-/// Q156: releases one reference on the GA10x pair (`local`, `remote`); when the
-/// refcount reaches 0 the mailbox is destroyed through GSP-RM
-/// (`gsp_route::ga10x_teardown_p2p_mailbox`, issuing the DESTROY control per GPU)
-/// and both slots are freed. A pair that is not in the table is a no-op (the
-/// LiveEngine path owns it, or it was never set up).
+/// JoshyDo PR #1367 item 4: bound on the teardown retry — a failed
+/// teardown is retried at most this many times per release call, and if it
+/// still fails the pair state is kept (`teardown_pending`) and retried on
+/// the next release/setup/UVM-teardown call for the pair. No unbounded
+/// loop, and no silent leak: the slot stays occupied and visible.
+#[cfg(not(nv_rs_edu_guest))]
+const GA10X_P2P_TEARDOWN_MAX_ATTEMPTS: u32 = 3;
+
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_try_teardown(local: u32, pa: u8, remote: u32, pb: u8) -> bool {
+    for _ in 0..GA10X_P2P_TEARDOWN_MAX_ATTEMPTS {
+        if crate::gsp_route::ga10x_teardown_p2p_mailbox(local, pa, remote, pb) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Frees both slots of a fully torn-down pair and reclaims empty entries.
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_free_slots(local: u32, pa: u8, remote: u32, pb: u8) {
+    if let Some(ea) = ga10x_p2p_entry(local) {
+        ea.slots[pa as usize] = Ga10xP2pSlot::EMPTY;
+    }
+    if let Some(eb) = ga10x_p2p_entry(remote) {
+        if eb.slots[pb as usize].remote_gpu_id == local {
+            eb.slots[pb as usize] = Ga10xP2pSlot::EMPTY;
+        }
+    }
+    for gpu in [local, remote] {
+        ga10x_p2p_reclaim_empty(gpu);
+    }
+}
+
+/// Tears the pair down iff neither the P2P-object refcount nor UVM's
+/// reference remains. Returns true when the slots were freed (or were
+/// already gone). On teardown failure the slots are kept with
+/// `teardown_pending` set (item 4).
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_teardown_if_unreferenced(local: u32, remote: u32) -> bool {
+    let Some((pa, pb)) = (|| {
+        let ea = ga10x_p2p_entry(local)?;
+        let pa = ea
+            .slots
+            .iter()
+            .position(|sl| sl.remote_gpu_id == remote)?;
+        let slot = ea.slots[pa];
+        if slot.refcount != 0 || slot.uvm_refcount != 0 {
+            return None;
+        }
+        Some((pa as u8, slot.remote_peer_id))
+    })() else {
+        return false;
+    };
+    if ga10x_p2p_try_teardown(local, pa, remote, pb) {
+        ga10x_p2p_free_slots(local, pa, remote, pb);
+        true
+    } else {
+        for (gpu, peer_slot) in [(local, pa), (remote, pb)] {
+            if let Some(e) = ga10x_p2p_entry(gpu) {
+                e.slots[peer_slot as usize].teardown_pending = true;
+            }
+        }
+        false
+    }
+}
+
+/// Q156: releases one reference on the GA10x pair (`local`, `remote`); when
+/// the last reference drops the mailbox is destroyed through GSP-RM and
+/// both slots are freed. JoshyDo PR #1367 items 3+4: the destroy is
+/// deferred while UVM holds its reference (`uvm_refcount`), and a failed
+/// destroy is retried (bounded) and otherwise kept pending instead of
+/// freeing the slots over a still-programmed mailbox. A pair that is not
+/// in the table is a no-op.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_p2p_release(local: u32, remote: u32) {
-    let (pa, pb, last) = {
+    let dropped_to_zero = {
         let Some(ea) = ga10x_p2p_entry(local) else {
             return;
         };
@@ -1302,6 +1452,8 @@ pub(crate) unsafe fn ga10x_p2p_release(local: u32, remote: u32) {
             .iter()
             .position(|s| s.remote_gpu_id == remote && s.refcount > 0)
         else {
+            // No object reference to drop: still retry a pending teardown.
+            ga10x_p2p_teardown_if_unreferenced(local, remote);
             return;
         };
         let pb = ea.slots[pa].remote_peer_id as usize;
@@ -1314,24 +1466,38 @@ pub(crate) unsafe fn ga10x_p2p_release(local: u32, remote: u32) {
                 }
             }
         }
-        (pa as u8, pb as u8, new_rc == 0)
+        new_rc == 0
     };
-    if last {
-        crate::gsp_route::ga10x_teardown_p2p_mailbox(local, pa, remote, pb);
-        if let Some(ea) = ga10x_p2p_entry(local) {
-            ea.slots[pa as usize] = Ga10xP2pSlot::EMPTY;
-        }
-        if let Some(eb) = ga10x_p2p_entry(remote) {
-            if eb.slots[pb as usize].remote_gpu_id == local {
-                eb.slots[pb as usize] = Ga10xP2pSlot::EMPTY;
+    if dropped_to_zero {
+        // Deferred (not skipped) while UVM references the peer_id: the
+        // teardown runs when `ga10x_p2p_release_uvm` drops that reference.
+        ga10x_p2p_teardown_if_unreferenced(local, remote);
+    }
+}
+
+/// JoshyDo PR #1367 item 3: drops UVM's reference on the GA10x pair
+/// (`local`, `remote`), taken by `ensure_p2p_peer_id` on UVM's behalf.
+/// Called from UVM's own teardown (`teardown_p2p_mailbox_pair`, reached
+/// from UVM p2p-object destroy and device/session destroy), i.e. only
+/// after UVM's peer mappings are gone. Runs the deferred hardware
+/// teardown when the P2P-object refcount is also zero.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_p2p_release_uvm(local: u32, remote: u32) {
+    let mut cleared = false;
+    for (gpu, peer) in [(local, remote), (remote, local)] {
+        if let Some(e) = ga10x_p2p_entry(gpu) {
+            if let Some(slot) = e
+                .slots
+                .iter_mut()
+                .find(|sl| sl.remote_gpu_id == peer && sl.uvm_refcount > 0)
+            {
+                slot.uvm_refcount = 0;
+                cleared = true;
             }
         }
-        // Reclaim a GPU's table entry once its last slot is freed, so a
-        // removed GPU's id cannot permanently consume one of the table's
-        // entries against a later, different GPU.
-        for gpu in [local, remote] {
-            ga10x_p2p_reclaim_empty(gpu);
-        }
+    }
+    if cleared {
+        ga10x_p2p_teardown_if_unreferenced(local, remote);
     }
 }
 
@@ -1426,6 +1592,10 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
         }
         let _node_guard = RmapiNodeLockGuard::acquire();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b);
+        // Item 3: UVM teardown also drops UVM's reference on a GA10x pair
+        // (previously this path never reached the GA10x table at all, so a
+        // UVM-held pair could only be freed by the P2P-object path).
+        ga10x_p2p_release_uvm(gpu_a, gpu_b);
     }
 }
 
