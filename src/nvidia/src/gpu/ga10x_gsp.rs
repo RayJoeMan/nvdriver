@@ -4225,19 +4225,46 @@ pub const NV_P2P_WREQMB_STRIDE: u32 = 0x40;
 /// BAR1-VA reservation (`kbusAllocP2PMailboxBar1_GM200`): no separate allocator exists
 /// here, so the offset is fixed by construction and `ga10x_peer_bar1` refuses segments
 /// intersecting it (those take the peer-aperture branch instead).
+/// JoshyDo PR #1367 item 2 (second half): stock bounds the P2P mailbox BAR1
+/// address below `MAILBOX_LIMIT` (16 GiB) whatever the aperture — see
+/// `bar1_setup::MAILBOX_LIMIT` (`kbusAllocP2PMailboxBar1_GM200` places the
+/// reservation with `limit = heap_limit.min(MAILBOX_LIMIT - 1)`). On a ReBAR
+/// GPU whose BAR1 identity window is larger than that, the mailbox must sit
+/// at the top of the *capped* window, not at the top of the real window.
+pub const P2P_MAILBOX_LIMIT: u64 = 0x4_0000_0000;
+
 pub const fn p2p_mailbox_offset(bar1_mapped: u64) -> Option<u64> {
-    if bar1_mapped >= P2P_MAILBOX_BYTES {
-        Some(bar1_mapped - P2P_MAILBOX_BYTES)
+    let capped = if bar1_mapped < P2P_MAILBOX_LIMIT {
+        bar1_mapped
+    } else {
+        P2P_MAILBOX_LIMIT
+    };
+    if capped >= P2P_MAILBOX_BYTES {
+        Some(capped - P2P_MAILBOX_BYTES)
     } else {
         None
     }
+}
+
+/// JoshyDo PR #1367 item 1: the GSP-RM P2P mailbox controls and the
+/// `NV_P2P_WREQMB_L/H` tag registers are only valid on the Turing/Ampere/Ada
+/// GSP parts this code targets (TU102 through AD107). Hopper and Blackwell
+/// are also GSP-RM GPUs, but stock does not program this mailbox there, so
+/// the gated behaviour must not land on them.
+pub const fn p2p_mailbox_arch_supported(boot: crate::gpu::chip_arch::BootId) -> bool {
+    matches!(
+        boot.arch_family(),
+        Some(crate::gpu::chip_arch::ArchFamily::Turing)
+            | Some(crate::gpu::chip_arch::ArchFamily::Ampere)
+            | Some(crate::gpu::chip_arch::ArchFamily::Ada)
+    )
 }
 
 /// Q156: true when the VRAM segment `[off, off + len)` intersects the fixed write-mailbox
 /// slice at the top of a BAR1 identity window of `bar1_mapped` bytes.
 pub const fn p2p_segment_hits_mailbox(bar1_mapped: u64, off: u64, len: u64) -> bool {
     match p2p_mailbox_offset(bar1_mapped) {
-        Some(base) => off < bar1_mapped && off.saturating_add(len) > base,
+        Some(base) => off < base + P2P_MAILBOX_BYTES && off.saturating_add(len) > base,
         None => false,
     }
 }
@@ -9423,5 +9450,38 @@ mod q156_p2p_tests {
         // A window smaller than the reservation has no slice.
         assert_eq!(p2p_mailbox_offset(256 * 1024), None);
         assert!(!p2p_segment_hits_mailbox(256 * 1024, 0, 256 * 1024));
+    }
+
+    #[test]
+    fn q156_mailbox_offset_is_capped_at_stock_limit_on_rebar() {
+        // ReBAR window far above stock's 16 GiB mailbox limit: the mailbox
+        // sits at the top of the capped window, not at the top of BAR1.
+        let win = 64 * 1024 * 1024 * 1024u64;
+        assert_eq!(
+            p2p_mailbox_offset(win),
+            Some(P2P_MAILBOX_LIMIT - P2P_MAILBOX_BYTES)
+        );
+        assert!(p2p_segment_hits_mailbox(
+            win,
+            P2P_MAILBOX_LIMIT - 0x1000,
+            0x1000
+        ));
+        // VRAM at/above the limit is ordinary memory, not the mailbox.
+        assert!(!p2p_segment_hits_mailbox(win, P2P_MAILBOX_LIMIT, 0x1000));
+        assert!(!p2p_segment_hits_mailbox(win, win - 0x1000, 0x1000));
+    }
+
+    #[test]
+    fn joshydo_p2p_mailbox_arch_is_tu102_through_ad107() {
+        use crate::gpu::chip_arch::BootId;
+        // PMC_BOOT_42 arch fields: Turing 0x16, Ampere 0x17, Hopper 0x18,
+        // Ada 0x19, Blackwell1 0x1a (boot42 = arch << 24 | impl << 20).
+        let boot = |arch: u32, impl_: u32| BootId::decode(0, (arch << 24) | (impl_ << 20));
+        assert!(p2p_mailbox_arch_supported(boot(0x16, 2))); // TU102
+        assert!(p2p_mailbox_arch_supported(boot(0x17, 2))); // GA102
+        assert!(p2p_mailbox_arch_supported(boot(0x19, 7))); // AD107
+        assert!(!p2p_mailbox_arch_supported(boot(0x18, 0))); // GH100
+        assert!(!p2p_mailbox_arch_supported(boot(0x1a, 2))); // GB102
+        assert!(!p2p_mailbox_arch_supported(boot(0x14, 0))); // GV100
     }
 }

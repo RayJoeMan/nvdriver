@@ -11783,6 +11783,16 @@ pub(crate) fn ga10x_gpu(gpu: u32) -> bool {
     ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_active_session(gpu)
 }
 
+/// JoshyDo PR #1367 item 1: true only for the TU102..AD107 GSP parts the P2P
+/// mailbox code targets. `ga10x_gpu` is true for every GSP-RM GPU, including
+/// Hopper and Blackwell, where the `NV_P2P_WREQMB_L/H` writes and the mailbox
+/// controls in this module must NOT land. A GPU known only through a
+/// gsp_bringup session (no `ga10x::get` record to read the chip identity
+/// from) fails closed.
+pub(crate) fn ga10x_p2p_gpu(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| fw::p2p_mailbox_arch_supported(g.boot_id()))
+}
+
 /// True when `root` is a live kernel-managed VA-space PD3 root owned by GA10x GPU `gpu`.
 pub(crate) fn ga10x_has_vas_root(gpu: u32, root: u64) -> bool {
     if root == 0 {
@@ -12368,6 +12378,11 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
     peer_local: u8,
     peer_remote: u8,
 ) -> bool {
+    // Item 1 arch gate: no HSHUB/mailbox programming (and no WREQMB tag
+    // writes, which happen inside the one-way setup) off TU102..AD107.
+    if !ga10x_p2p_gpu(local) || !ga10x_p2p_gpu(remote) {
+        return false;
+    }
     let mut hshub_issued = false;
     for (gpu, peer) in [(local, peer_local), (remote, peer_remote)] {
         let mut p = [0u8; fw::LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG];

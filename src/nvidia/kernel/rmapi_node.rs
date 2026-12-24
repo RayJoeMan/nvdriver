@@ -7188,8 +7188,15 @@ fn static_bar1_mappable(
     offset: u64,
     size: u64,
 ) -> (bool, u64) {
+    // JoshyDo PR #1367 item 2 (first half): never hand a CPU/modeset mapping
+    // over the P2P write-mailbox slice at the (stock-capped) top of the
+    // window — it would alias the mailbox.
+    let hits_mailbox = nv_rs_core::gpu::ga10x_gsp::p2p_segment_hits_mailbox(
+        bar1_mapped, offset, size,
+    );
     let mappable = bar1_phys_base != 0
         && bar1_mapped != 0
+        && !hits_mailbox
         && offset
             .checked_add(size)
             .is_some_and(|end| end <= bar1_mapped);
