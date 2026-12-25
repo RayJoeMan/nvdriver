@@ -1661,7 +1661,9 @@ fn retirement_in_use_in(holds: &[Ga10xUvmHold], kept_owner: usize, retirement: u
 mod uvm_hold_tests {
     use super::{
         ga10x_p2p_drain_transferred_holds, ga10x_p2p_entry, ga10x_p2p_entry_or_new,
-        ga10x_p2p_note_teardown_retry_failure, ga10x_p2p_release, ga10x_p2p_release_uvm_owner,
+        ga10x_p2p_note_teardown_retry_failure, ga10x_p2p_pair_pending_quarantined,
+        ga10x_p2p_pair_teardown_retryable, ga10x_p2p_peer_id_for, ga10x_p2p_release,
+        ga10x_p2p_release_uvm_owner,
         ga10x_p2p_retirement_in_use, ga10x_p2p_retry_pending_teardowns,
         ga10x_p2p_retry_pending_teardowns_all, ga10x_p2p_teardown_if_unreferenced,
         ga10x_p2p_transfer_uvm_owner, ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold,
@@ -2303,6 +2305,151 @@ mod uvm_hold_tests {
     }
 
     #[test]
+    fn live_peer_id_refused_when_programming_session_replaced() {
+        let _lock = super::lock_test_engine_pool();
+        // Step 10 (round-10 Item 1): GPUs 77/88 are not live in the
+        // host harness, so NO session is published for either
+        // endpoint, while the referenced slots carry a recorded
+        // programming identity — the endpoint-replaced case. The
+        // live-pair hand-out must refuse the stale peer_id and move
+        // the pair to pending + quarantined under the PROGRAMMING
+        // identity, exactly as the first-teardown gate treats it,
+        // without dropping the references the pair still holds.
+        // Demonstrated against pre-fix behavior: with the Step 10
+        // gate in `ga10x_p2p_peer_id_for` disabled, this test fails —
+        // the pre-fix hand-out returns `Some(0)` from refcounts
+        // alone and the slots stay live and unquarantined.
+        for (gpu, peer, own, peer_tok) in
+            [(77u32, 88u32, 0x1111u64, 0x2222u64), (88, 77, 0x2222, 0x1111)]
+        {
+            let e = ga10x_p2p_entry_or_new(gpu).unwrap();
+            e.slots[0] = Ga10xP2pSlot {
+                remote_gpu_id: peer,
+                remote_peer_id: 0,
+                refcount: 1,
+                uvm_refcount: 0,
+                teardown_pending: false,
+                teardown_quarantined: false,
+                teardown_reschedules: 0,
+                teardown_owner_session: 0,
+                teardown_peer_session: 0,
+                program_owner_session: own,
+                program_peer_session: peer_tok,
+            };
+        }
+        assert_eq!(unsafe { ga10x_p2p_peer_id_for(77, 88) }, None);
+        // A second hand-out attempt refuses it again (the gate's
+        // mark is idempotent; the pair does not become live again
+        // just because it is now teardown-pending).
+        assert_eq!(unsafe { ga10x_p2p_peer_id_for(77, 88) }, None);
+        assert_eq!(unsafe { ga10x_p2p_peer_id_for(88, 77) }, None);
+        for (gpu, own, peer_tok) in [(77u32, 0x1111u64, 0x2222u64), (88, 0x2222, 0x1111)] {
+            let e = ga10x_p2p_entry(gpu).unwrap();
+            assert!(e.slots[0].teardown_pending);
+            assert!(e.slots[0].teardown_quarantined);
+            assert!(!teardown_retryable(&e.slots[0]));
+            assert_eq!(e.slots[0].teardown_owner_session, own);
+            assert_eq!(e.slots[0].teardown_peer_session, peer_tok);
+            // The references are untouched: the gate refuses the
+            // hand-out, it does not release the pair.
+            assert_eq!(e.slots[0].refcount, 1);
+            e.slots = [Ga10xP2pSlot::EMPTY; 8];
+            e.gpu_id = 0;
+        }
+    }
+
+    #[test]
+    fn live_peer_id_handed_out_when_no_programming_identity_recorded() {
+        let _lock = super::lock_test_engine_pool();
+        // Step 10 (round-10 Item 1), the no-recorded-identity case:
+        // the gate mirrors Step 9's decision helpers — a slot with
+        // both program tokens 0 carries no evidence either way, so
+        // it is handed out as before rather than quarantined on an
+        // absent capture (the same choice
+        // `program_session_decision_requires_programming_identity`
+        // pins for the teardown helpers).
+        for (gpu, peer) in [(77u32, 88u32), (88, 77)] {
+            let e = ga10x_p2p_entry_or_new(gpu).unwrap();
+            e.slots[0] = Ga10xP2pSlot {
+                remote_gpu_id: peer,
+                remote_peer_id: 0,
+                refcount: 1,
+                uvm_refcount: 0,
+                teardown_pending: false,
+                teardown_quarantined: false,
+                teardown_reschedules: 0,
+                teardown_owner_session: 0,
+                teardown_peer_session: 0,
+                program_owner_session: 0,
+                program_peer_session: 0,
+            };
+        }
+        assert_eq!(unsafe { ga10x_p2p_peer_id_for(77, 88) }, Some(0));
+        for gpu in [77u32, 88] {
+            let e = ga10x_p2p_entry(gpu).unwrap();
+            assert!(!e.slots[0].teardown_pending);
+            assert!(!e.slots[0].teardown_quarantined);
+            e.slots = [Ga10xP2pSlot::EMPTY; 8];
+            e.gpu_id = 0;
+        }
+    }
+
+    #[test]
+    fn setup_residue_predicates_pin_recovery_and_quarantine_decisions() {
+        let _lock = super::lock_test_engine_pool();
+        // Step 10 (round-10 Item 2 + the Item 1 setup guard): the
+        // scheduling call in `ga10x_p2p_setup`'s `FailedPending` arm
+        // is `#[cfg(not(feature = "host"))]`, so the host harness
+        // cannot observe the worker being queued — this test pins
+        // the DECISIONS both setup sites consult, on fixtures shaped
+        // exactly like the slots those arms record / produce, and
+        // states that limit plainly. `ga10x_p2p_pair_pending_quarantined`
+        // is new surface (it did not exist pre-fix, so this test
+        // cannot fail against pre-fix code for that half);
+        // `ga10x_p2p_pair_teardown_retryable` is the Step 8 predicate
+        // the FailedPending arm now consults at record time.
+        for (gpu, peer, own, peer_tok) in
+            [(77u32, 88u32, 0x1111u64, 0x2222u64), (88, 77, 0x2222, 0x1111)]
+        {
+            let e = ga10x_p2p_entry_or_new(gpu).unwrap();
+            // Exactly the `FailedPending` slot write: zero
+            // references, teardown-pending, not quarantined.
+            e.slots[0] = Ga10xP2pSlot {
+                remote_gpu_id: peer,
+                remote_peer_id: 0,
+                refcount: 0,
+                uvm_refcount: 0,
+                teardown_pending: true,
+                teardown_quarantined: false,
+                teardown_reschedules: 0,
+                teardown_owner_session: own,
+                teardown_peer_session: peer_tok,
+                program_owner_session: own,
+                program_peer_session: peer_tok,
+            };
+        }
+        // Recorded residue is retryable, so the record-time
+        // scheduling predicate fires; it is not yet quarantined, so
+        // the Item 1 setup guard does not block on it.
+        assert!(ga10x_p2p_pair_teardown_retryable(77, 88));
+        assert!(!ga10x_p2p_pair_pending_quarantined(77, 88));
+        // Once the pair is quarantined the setup guard blocks and
+        // the residue is no longer retryable (the worker must not
+        // reschedule for it forever).
+        for gpu in [77u32, 88] {
+            let e = ga10x_p2p_entry(gpu).unwrap();
+            e.slots[0].teardown_quarantined = true;
+        }
+        assert!(ga10x_p2p_pair_pending_quarantined(77, 88));
+        assert!(!ga10x_p2p_pair_teardown_retryable(77, 88));
+        for gpu in [77u32, 88] {
+            let e = ga10x_p2p_entry(gpu).unwrap();
+            e.slots = [Ga10xP2pSlot::EMPTY; 8];
+            e.gpu_id = 0;
+        }
+    }
+
+    #[test]
     fn release_reports_failed_object_only_teardown() {
         let _lock = super::lock_test_engine_pool();
         // Step 9 (round-9 Item 2): `ga10x_p2p_release`'s return value
@@ -2346,13 +2493,67 @@ mod uvm_hold_tests {
 /// side of the table, mirroring `LiveEnginePool::peer_id_for`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_p2p_peer_id_for(local: u32, remote: u32) -> Option<u8> {
-    let e = ga10x_p2p_entry(local)?;
-    e.slots
-        .iter()
+    let (idx, slot) = {
+        let e = ga10x_p2p_entry(local)?;
         // A pair held only by UVM (`uvm_refcount`, item 3) is still live:
         // its peer_id is exactly what UVM's PTEs encode.
-        .position(|s| s.remote_gpu_id == remote && (s.refcount > 0 || s.uvm_refcount > 0))
-        .map(|idx| idx as u8)
+        let idx = e
+            .slots
+            .iter()
+            .position(|s| s.remote_gpu_id == remote && (s.refcount > 0 || s.uvm_refcount > 0))?;
+        (idx, e.slots[idx])
+    };
+    // Step 10 (round-10 Item 1): a live pair is handed out only while
+    // both endpoints still publish the sessions that PROGRAMMED it
+    // (Step 9's recorded identity). Nothing in the session-end path
+    // clears this table, so an endpoint can be replaced under a pair
+    // that stays referenced; returning its peer_id then hands UVM a
+    // mailbox the current sessions never programmed. On mismatch the
+    // pair gets exactly the first-teardown gate's treatment — marked
+    // teardown-pending under the PROGRAMMING identity and quarantined
+    // (see `ga10x_p2p_teardown_if_unreferenced`) — and no peer_id is
+    // returned, so callers fail / re-establish instead of consuming a
+    // stale ID. The decision mirrors Step 9's helpers: a slot with no
+    // recorded identity (both program tokens 0) carries no evidence
+    // either way and is handed out as before. Teardown-pending slots
+    // recorded by the release paths carry zero references, so the
+    // refcount test above already excludes them; a slot THIS gate
+    // marks keeps its references, and a later call re-enters the gate
+    // and refuses it again (the mark is idempotent).
+    if teardown_program_mismatch(
+        &slot,
+        crate::gsp_route::ga10x_p2p_session_token(local),
+        crate::gsp_route::ga10x_p2p_session_token(remote),
+    ) {
+        ga10x_p2p_mark_teardown_pending_as(
+            local,
+            idx as u8,
+            remote,
+            slot.remote_peer_id,
+            slot.program_owner_session,
+            slot.program_peer_session,
+        );
+        ga10x_p2p_quarantine_pair(local, idx as u8, remote, slot.remote_peer_id);
+        return None;
+    }
+    Some(idx as u8)
+}
+
+/// Step 10 (round-10 Item 1): true when `local`'s slot for `remote`
+/// is teardown-pending AND quarantined. `ga10x_p2p_setup` consults
+/// this after its live branch: a pair the live-pair gate just refused
+/// on a programming-session mismatch is in exactly this state, and
+/// setup must not fall through and program a fresh pair over it in
+/// the same call (the pending/quarantine gate at the head of setup
+/// only runs on entry, so a later setup call is refused there).
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_pair_pending_quarantined(local: u32, remote: u32) -> bool {
+    match ga10x_p2p_entry(local) {
+        Some(e) => e.slots.iter().any(|s| {
+            s.remote_gpu_id == remote && s.teardown_pending && s.teardown_quarantined
+        }),
+        None => false,
+    }
 }
 
 /// Q156: clears `gpu`'s GA10x pair-table entry if every slot in it is empty,
@@ -2535,6 +2736,16 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
             eb.slots[pb as usize].refcount = eb.slots[pb as usize].refcount.saturating_add(1);
             return Some((pa, pb));
         }
+        // Step 10 (round-10 Item 1): the live branch above refused a
+        // referenced pair whose programming identity no longer
+        // matches the published sessions — `ga10x_p2p_peer_id_for`
+        // has just moved it to pending + quarantined. Do not fall
+        // through and claim fresh slots / program over it in this
+        // same call; return no pair, exactly as the head-of-setup
+        // quarantine gate refuses a later setup call for this pair.
+        if ga10x_p2p_pair_pending_quarantined(local, remote) {
+            return None;
+        }
         // Step 8 (round-8 Item 1): this path programs the PCIe P2P
         // mailbox (HSHUB `programPciePeerMask` + the mailbox controls
         // in `gsp_route::ga10x_setup_p2p_mailbox`, from the endpoints'
@@ -2635,6 +2846,26 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
                     program_owner_session: prog_remote,
                     program_peer_session: prog_local,
                 };
+                // Step 10 (round-10 Item 2): this residue has no
+                // successful object and no UVM hold, so no final
+                // release will ever schedule its recovery (the
+                // Step 8/9 scheduling fixes all hang off a release).
+                // Schedule the deferred worker at record time when
+                // the recorded pair is retryable, the same worker
+                // and cfg shape the release paths use: its workfn
+                // runs the backing reclaim and the deferred drain,
+                // whose passes sweep pending P2P teardowns and
+                // reschedule while any remain. (These are the only
+                // slot writes in the setup path that record
+                // teardown-pending residue: the success writes are
+                // not pending, and `FailedClean` leaves no slots.)
+                let residue_retryable = ga10x_p2p_pair_teardown_retryable(local, remote);
+                #[cfg(not(feature = "host"))]
+                if residue_retryable {
+                    crate::uvm_interface_ffi::queue_backing_reclaim();
+                }
+                #[cfg(feature = "host")]
+                let _ = residue_retryable;
                 return None;
             }
         }
