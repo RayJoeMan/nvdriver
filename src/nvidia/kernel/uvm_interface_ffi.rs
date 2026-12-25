@@ -4631,6 +4631,29 @@ unsafe fn get_p2p_caps_once(
     }
 }
 
+/// Step 13 (round-13): the Step 12 retry loop around
+/// `get_p2p_caps_once`, extracted from `nv_rs_uvm_iface_get_p2p_caps`
+/// so host tests can drive the loop's control flow with stub passes
+/// and sleeps (the host harness's trylock shim never answers
+/// `BUSY_RETRY`, so the entry point itself cannot be made to retry
+/// under test). The entry point passes closures wrapping the real
+/// pass and `nv_rs_os_sleep_us`; the loop logic is exactly the
+/// Step 12 loop: repeat while the pass answers `BUSY_RETRY`, up to
+/// `P2P_CAPS_NODE_ROUNDS` passes in total, sleeping
+/// `P2P_CAPS_NODE_ROUND_SLEEP_US` between passes.
+#[cfg(not(nv_rs_edu_guest))]
+fn get_p2p_caps_with_retries(mut pass: impl FnMut() -> u32, mut sleep: impl FnMut(u32)) -> u32 {
+    let mut round = 1;
+    loop {
+        let st = pass();
+        if st != nv_rs_core::uvm::status::BUSY_RETRY.0 || round == P2P_CAPS_NODE_ROUNDS {
+            return st;
+        }
+        sleep(P2P_CAPS_NODE_ROUND_SLEEP_US);
+        round += 1;
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
@@ -4651,21 +4674,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
         // solely from the node try-guard's exhaustion (the dispatch
         // layer's `get_p2p_caps` never returns it), and every other
         // status is the pass's final answer, returned at once.
+        // The loop itself lives in `get_p2p_caps_with_retries`.
         #[cfg(nv_rs_edu_guest)]
         {
             get_p2p_caps_once(dev_a, dev_b, out_caps)
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            let mut round = 1;
-            loop {
-                let st = get_p2p_caps_once(dev_a, dev_b, out_caps);
-                if st != nv_rs_core::uvm::status::BUSY_RETRY.0 || round == P2P_CAPS_NODE_ROUNDS {
-                    return st;
-                }
-                nv_rs_os_sleep_us(P2P_CAPS_NODE_ROUND_SLEEP_US);
-                round += 1;
-            }
+            get_p2p_caps_with_retries(
+                || unsafe { get_p2p_caps_once(dev_a, dev_b, out_caps) },
+                |us| unsafe { nv_rs_os_sleep_us(us) },
+            )
         }
     }
 }
@@ -5237,4 +5256,82 @@ fn p2p_caps_node_retry_window_is_rpc_scale_and_bounded() {
     // The uncontended contract is unchanged: a registered pair with no
     // programmed peer ids still answers OK on the first pass (the
     // Step 11 test above pins the full shape of that answer).
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn p2p_caps_retry_loop_runs_all_rounds_on_persistent_busy_retry() {
+    // Step 13 (round-13): the retry loop's pass count is honored — a
+    // pass that always answers `BUSY_RETRY` is run exactly
+    // `P2P_CAPS_NODE_ROUNDS` times, with exactly one inter-pass sleep
+    // of `P2P_CAPS_NODE_ROUND_SLEEP_US` between consecutive passes,
+    // and the final `BUSY_RETRY` is the loop's answer.
+    use core::cell::Cell;
+    let passes = Cell::new(0u32);
+    let sleeps = Cell::new(0u32);
+    let st = get_p2p_caps_with_retries(
+        || {
+            passes.set(passes.get() + 1);
+            nv_rs_core::uvm::status::BUSY_RETRY.0
+        },
+        |us| {
+            sleeps.set(sleeps.get() + 1);
+            assert_eq!(us, P2P_CAPS_NODE_ROUND_SLEEP_US);
+        },
+    );
+    assert_eq!(st, nv_rs_core::uvm::status::BUSY_RETRY.0);
+    assert_eq!(passes.get(), P2P_CAPS_NODE_ROUNDS);
+    assert_eq!(sleeps.get(), P2P_CAPS_NODE_ROUNDS - 1);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn p2p_caps_retry_loop_retries_only_busy_retry_until_success() {
+    // Step 13 (round-13): only `BUSY_RETRY` is retried — a pass that
+    // answers `BUSY_RETRY` three times and then `OK` is run four
+    // times with three inter-pass sleeps, and the loop returns `OK`
+    // without running any further pass.
+    use core::cell::Cell;
+    let passes = Cell::new(0u32);
+    let sleeps = Cell::new(0u32);
+    let st = get_p2p_caps_with_retries(
+        || {
+            let n = passes.get() + 1;
+            passes.set(n);
+            if n <= 3 {
+                nv_rs_core::uvm::status::BUSY_RETRY.0
+            } else {
+                NvStatus::OK.0
+            }
+        },
+        |_| {
+            sleeps.set(sleeps.get() + 1);
+        },
+    );
+    assert_eq!(st, NvStatus::OK.0);
+    assert_eq!(passes.get(), 4);
+    assert_eq!(sleeps.get(), 3);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn p2p_caps_retry_loop_returns_other_statuses_immediately() {
+    // Step 13 (round-13): a status other than `BUSY_RETRY` is the
+    // pass's final answer — the loop returns it after exactly one
+    // pass and never sleeps.
+    use core::cell::Cell;
+    let passes = Cell::new(0u32);
+    let sleeps = Cell::new(0u32);
+    let st = get_p2p_caps_with_retries(
+        || {
+            passes.set(passes.get() + 1);
+            NvStatus::INVALID_ARGUMENT.0
+        },
+        |_| {
+            sleeps.set(sleeps.get() + 1);
+        },
+    );
+    assert_eq!(st, NvStatus::INVALID_ARGUMENT.0);
+    assert_eq!(passes.get(), 1);
+    assert_eq!(sleeps.get(), 0);
 }
