@@ -1065,9 +1065,17 @@ pub(crate) unsafe fn p2p_transport_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
 
 /// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
 /// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
-/// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.
+/// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs. `owner` identifies the UVM
+/// mapping owner on whose behalf a GA10x peer_id is handed out (the native
+/// UVM file pointer, or the interface VA-space handle): the GA10x arm
+/// records that owner's hold so the pair's UVM reference is dropped per
+/// owner at UVM teardown (F3).
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Option<u8> {
+pub(crate) unsafe fn ensure_p2p_peer_id(
+    owner: usize,
+    local_gpu: u32,
+    remote_gpu: u32,
+) -> Option<u8> {
     unsafe {
         if local_gpu == 0 || remote_gpu == 0 || local_gpu == remote_gpu {
             return None;
@@ -1102,12 +1110,15 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         if crate::gsp_route::ga10x_p2p_gpu(local_gpu) && crate::gsp_route::ga10x_p2p_gpu(remote_gpu) {
             // JoshyDo PR #1367 item 3: this is UVM's entry point (its map
             // paths in `uvm_node` / `uvm_interface_ffi`); UVM itself holds
-            // no reference, so take the sticky UVM reference on its behalf
-            // before handing out the peer_id. It is dropped only by
-            // `ga10x_p2p_release_uvm` from UVM's teardown, so freeing the
-            // P2P object can no longer tear the mailbox down under live
-            // UVM peer PTEs, and the peer_id cannot outlive the pair: a
-            // deferred teardown runs the moment both references are gone.
+            // no reference, so take the UVM reference on its behalf before
+            // handing out the peer_id, and record the caller's hold
+            // (`owner`, F3) so the reference is dropped per owner from
+            // UVM's own teardown — native file release or interface
+            // VA-space destroy — and only once the last owner lets go.
+            // Freeing the P2P object can no longer tear the mailbox down
+            // under live UVM peer PTEs, and the peer_id cannot outlive
+            // the pair: a deferred teardown runs the moment both
+            // references are gone.
             if let Some(peer_a) = ga10x_p2p_peer_id_for(local_gpu, remote_gpu) {
                 for (gpu, peer) in [(local_gpu, remote_gpu), (remote_gpu, local_gpu)] {
                     if let Some(e) = ga10x_p2p_entry(gpu) {
@@ -1124,6 +1135,7 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
                         }
                     }
                 }
+                ga10x_p2p_uvm_hold(owner, local_gpu, remote_gpu);
                 return Some(peer_a);
             }
             let pair = ga10x_p2p_setup(local_gpu, remote_gpu)?;
@@ -1141,6 +1153,7 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
                     }
                 }
             }
+            ga10x_p2p_uvm_hold(owner, local_gpu, remote_gpu);
             return Some(pair.0);
         }
         None
@@ -1157,13 +1170,15 @@ struct Ga10xP2pSlot {
     remote_peer_id: u8,
     /// References held by P2P objects (the construct/free path in `gpu.rs`).
     refcount: u32,
-    /// JoshyDo PR #1367 item 3: sticky reference held by UVM peer mappings.
+    /// JoshyDo PR #1367 item 3: reference held by UVM peer mappings.
     /// `ensure_p2p_peer_id` (called from UVM's map paths, which take no
-    /// reference of their own) sets this to 1 on first UVM use; it is
-    /// dropped only by `ga10x_p2p_release_uvm`, reached from UVM's own
-    /// p2p-object/device teardown. While it is non-zero the object free
-    /// path must not tear the pair down: UVM PTEs encode the peer_id and
-    /// would break.
+    /// reference of their own) sets this to 1 on first UVM use and
+    /// records the caller's per-owner hold (F3); it is dropped by
+    /// `ga10x_p2p_release_uvm` once the last owner's hold is gone —
+    /// reached from UVM's native file release, the interface VA-space
+    /// teardown, and the p2p-object/device teardown. While it is
+    /// non-zero the object free path must not tear the pair down: UVM
+    /// PTEs encode the peer_id and would break.
     uvm_refcount: u32,
     /// Item 4: the last reference dropped but the hardware teardown
     /// failed (after the bounded retry); the slot is kept, peer_id not
@@ -1231,6 +1246,91 @@ fn ga10x_p2p_entry_or_new(gpu: u32) -> Option<&'static mut Ga10xP2pGpu> {
         }
     };
     Some(&mut t[idx])
+}
+
+/// JoshyDo PR #1367 item 3 (F3): one UVM owner's hold on a GA10x pair,
+/// recorded by `ensure_p2p_peer_id` when it hands a peer_id to a UVM map
+/// path. `owner` is the mapping owner's identity: the native UVM file
+/// pointer (`UvmFile` as `usize`) or the interface VA-space handle. The
+/// slot's `uvm_refcount` is the pair-level flag; this table is what makes
+/// it releasable per owner: the flag clears only when the LAST owner's
+/// hold on the pair drops, so one owner's teardown cannot tear the
+/// mailbox down under another owner's live peer PTEs.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct Ga10xUvmHold {
+    owner: usize,
+    local_gpu_id: u32,
+    remote_gpu_id: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Ga10xUvmHold {
+    const EMPTY: Self = Self {
+        owner: 0,
+        local_gpu_id: 0,
+        remote_gpu_id: 0,
+    };
+}
+
+/// Bounded by construction: at most one entry per (owner, ordered pair);
+/// owners are UVM files / interface VA spaces and ordered pairs are
+/// bounded by `MAX_LIVE_GPUS`. If the table ever fills, the hold is not
+/// recorded and that pair keeps the pre-F3 behaviour (flag cleared only
+/// by the wholesale interface teardown) rather than failing the map.
+#[cfg(not(nv_rs_edu_guest))]
+static mut GA10X_P2P_UVM_HOLDS: [Ga10xUvmHold; 128] = [Ga10xUvmHold::EMPTY; 128];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_uvm_holds() -> &'static mut [Ga10xUvmHold; 128] {
+    unsafe { &mut *ptr::addr_of_mut!(GA10X_P2P_UVM_HOLDS) }
+}
+
+/// Records `owner`'s hold on the ordered pair (`local`, `remote`);
+/// idempotent per (owner, pair).
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_uvm_hold(owner: usize, local: u32, remote: u32) {
+    if owner == 0 {
+        return;
+    }
+    let holds = ga10x_p2p_uvm_holds();
+    if holds
+        .iter()
+        .any(|h| h.owner == owner && h.local_gpu_id == local && h.remote_gpu_id == remote)
+    {
+        return;
+    }
+    if let Some(slot) = holds.iter_mut().find(|h| h.owner == 0) {
+        *slot = Ga10xUvmHold {
+            owner,
+            local_gpu_id: local,
+            remote_gpu_id: remote,
+        };
+    }
+}
+
+/// True while any owner still holds the unordered pair {`a`, `b`} (either
+/// mapping direction encodes the same two slots).
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_uvm_pair_held(a: u32, b: u32) -> bool {
+    ga10x_p2p_uvm_holds().iter().any(|h| {
+        h.owner != 0
+            && ((h.local_gpu_id == a && h.remote_gpu_id == b)
+                || (h.local_gpu_id == b && h.remote_gpu_id == a))
+    })
+}
+
+/// Drops every hold recorded for the unordered pair {`a`, `b`}.
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_uvm_forget_pair(a: u32, b: u32) {
+    for h in ga10x_p2p_uvm_holds().iter_mut() {
+        if h.owner != 0
+            && ((h.local_gpu_id == a && h.remote_gpu_id == b)
+                || (h.local_gpu_id == b && h.remote_gpu_id == a))
+        {
+            *h = Ga10xUvmHold::EMPTY;
+        }
+    }
 }
 
 /// Q156: `local`'s peer_id for the GA10x pair (`local`, `remote`), if the pair is
@@ -1479,10 +1579,15 @@ pub(crate) unsafe fn ga10x_p2p_release(local: u32, remote: u32) {
 /// (`local`, `remote`), taken by `ensure_p2p_peer_id` on UVM's behalf.
 /// Called from UVM's own teardown (`teardown_p2p_mailbox_pair`, reached
 /// from UVM p2p-object destroy and device/session destroy), i.e. only
-/// after UVM's peer mappings are gone. Runs the deferred hardware
-/// teardown when the P2P-object refcount is also zero.
+/// after UVM's peer mappings are gone, and from
+/// `ga10x_p2p_release_uvm_owner` for pairs whose last per-owner hold
+/// dropped (F3). Runs the deferred hardware teardown when the
+/// P2P-object refcount is also zero.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_p2p_release_uvm(local: u32, remote: u32) {
+    // F3: this entry point is UVM's wholesale teardown for the pair; any
+    // per-owner holds recorded for it end here too.
+    ga10x_p2p_uvm_forget_pair(local, remote);
     let mut cleared = false;
     for (gpu, peer) in [(local, remote), (remote, local)] {
         if let Some(e) = ga10x_p2p_entry(gpu) {
@@ -1498,6 +1603,40 @@ pub(crate) unsafe fn ga10x_p2p_release_uvm(local: u32, remote: u32) {
     }
     if cleared {
         ga10x_p2p_teardown_if_unreferenced(local, remote);
+    }
+}
+
+/// JoshyDo PR #1367 item 3 (F3): drops every UVM hold recorded for
+/// `owner` — a native UVM file at `nv_rs_uvm_file_release`, or an
+/// interface VA space at address-space destroy. For each pair whose
+/// last hold this was, the pair-level UVM reference is released via
+/// `ga10x_p2p_release_uvm`; a pair another owner still holds keeps its
+/// reference. Holds cover error paths by construction: they are taken
+/// when the peer_id is handed out and dropped only here or by the
+/// wholesale interface teardown, never per mapping.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_p2p_release_uvm_owner(owner: usize) {
+    if owner == 0 {
+        return;
+    }
+    // Collect this owner's ordered pairs first (at most
+    // MAX_LIVE_GPUS * (MAX_LIVE_GPUS - 1) exist), drop the entries, then
+    // release the pairs no owner holds any more.
+    let mut pairs = [(0u32, 0u32); 64];
+    let mut count = 0usize;
+    for h in ga10x_p2p_uvm_holds().iter_mut() {
+        if h.owner == owner {
+            if count < pairs.len() {
+                pairs[count] = (h.local_gpu_id, h.remote_gpu_id);
+                count += 1;
+            }
+            *h = Ga10xUvmHold::EMPTY;
+        }
+    }
+    for &(local, remote) in &pairs[..count] {
+        if !ga10x_p2p_uvm_pair_held(local, remote) {
+            unsafe { ga10x_p2p_release_uvm(local, remote) };
+        }
     }
 }
 
@@ -7357,13 +7496,16 @@ fn static_bar1_mappable(
     bar1_mapped: u64,
     offset: u64,
     size: u64,
+    mailbox_reserved: bool,
 ) -> (bool, u64) {
     // JoshyDo PR #1367 item 2 (first half): never hand a CPU/modeset mapping
     // over the P2P write-mailbox slice at the (stock-capped) top of the
-    // window — it would alias the mailbox.
-    let hits_mailbox = nv_rs_core::gpu::ga10x_gsp::p2p_segment_hits_mailbox(
-        bar1_mapped, offset, size,
-    );
+    // window — it would alias the mailbox. F2: the slice exists only
+    // where the mailbox is reserved (`mailbox_reserved`, threaded from
+    // both callers as `ga10x_p2p_gpu`); on Hopper/Blackwell there is no
+    // reservation and the top of the window is ordinary VRAM.
+    let hits_mailbox = mailbox_reserved
+        && nv_rs_core::gpu::ga10x_gsp::p2p_segment_hits_mailbox(bar1_mapped, offset, size);
     let mappable = bar1_phys_base != 0
         && bar1_mapped != 0
         && !hits_mailbox
@@ -7410,7 +7552,22 @@ pub(crate) unsafe fn modeset_vram_alloc(
             if !static_prefix || bar1_phys_base == 0 || bar1_mapped == 0 {
                 return -12; // -ENOMEM
             }
-            client_last.min(bar1_mapped.saturating_sub(1))
+            let mut last = client_last.min(bar1_mapped.saturating_sub(1));
+            // F1: a BAR1_MAPPABLE grant must never land in the P2P
+            // write-mailbox slice at the top of the window: the grant
+            // would succeed with `bar1_mappable = 0`, silently breaking
+            // the caller's BAR1 requirement. Exclude the slice from the
+            // placement region where the GPU reserves one, so placement
+            // either satisfies BAR1 or fails with -ENOMEM below (via the
+            // `heap_base > region_last` check).
+            if crate::gsp_route::ga10x_p2p_gpu(gpu_id) {
+                if let Some(mailbox_base) =
+                    nv_rs_core::gpu::ga10x_gsp::p2p_mailbox_offset(bar1_mapped)
+                {
+                    last = last.min(mailbox_base.saturating_sub(1));
+                }
+            }
+            last
         } else {
             client_last
         };
@@ -7540,7 +7697,13 @@ pub(crate) unsafe fn modeset_vram_alloc(
         }
 
         let (is_bar1, out_bar1_phys) = if static_prefix {
-            static_bar1_mappable(bar1_phys_base, bar1_mapped, granted.offset, granted.size)
+            static_bar1_mappable(
+                bar1_phys_base,
+                bar1_mapped,
+                granted.offset,
+                granted.size,
+                crate::gsp_route::ga10x_p2p_gpu(gpu_id),
+            )
         } else {
             (false, 0)
         };
@@ -7659,7 +7822,13 @@ pub(crate) unsafe fn query_modeset_rm_mem(
                 let (is_bar1, out_bar1_phys) = if bar1_allows_static_modeset_prefix(gpu_id) {
                     let (bar1_phys_base, bar1_mapped) =
                         modeset_bar1_window(node, gpu_id).unwrap_or((0, 0));
-                    static_bar1_mappable(bar1_phys_base, bar1_mapped, offset, bytes)
+                    static_bar1_mappable(
+                        bar1_phys_base,
+                        bar1_mapped,
+                        offset,
+                        bytes,
+                        crate::gsp_route::ga10x_p2p_gpu(gpu_id),
+                    )
                 } else {
                     (false, 0)
                 };

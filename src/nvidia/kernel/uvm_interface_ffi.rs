@@ -1634,6 +1634,13 @@ fn finish_address_space_destroy(iface: &mut UvmInterfaceRegistry, va_space: u64)
     };
     schedule_retirement_retry(st != NvStatus::OK);
     let destroy_st = iface.address_space_destroy(va_space);
+    // F3: drop this VA space's GA10x P2P holds now that its peer mappings
+    // are gone; a pair whose last UVM owner this was gets its UVM
+    // reference released (and the deferred mailbox teardown runs).
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        crate::rmapi_node::ga10x_p2p_release_uvm_owner(va_space as usize);
+    }
     if st != NvStatus::OK { st } else { destroy_st }
 }
 
@@ -3202,9 +3209,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         Err(st) => return st.0,
                     };
                     let peer_id = if is_peer_vram {
-                        let Some(pid) =
-                            crate::rmapi_node::ensure_p2p_peer_id(vas_gpu_id, mem_gpu_id)
-                        else {
+                        let Some(pid) = crate::rmapi_node::ensure_p2p_peer_id(
+                            va_space as usize,
+                            vas_gpu_id,
+                            mem_gpu_id,
+                        ) else {
                             return NV_ERR_NOT_SUPPORTED.0;
                         };
                         pid

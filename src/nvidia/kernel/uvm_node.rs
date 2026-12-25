@@ -3594,6 +3594,79 @@ impl Backend for KernelUvmBackend {
         )
     }
 
+    /// JoshyDo PR #1367 F4: the peer-route half of `map_external`'s
+    /// preflight, hoisted into the validate phase. `map_external_allocation`
+    /// removes the overlapping existing mapping before `map_external` runs,
+    /// so a route that only fails there (segments the BAR1 identity window
+    /// refuses, and a peer mailbox that cannot be programmed) destroyed
+    /// the old mapping and restored nothing. Resolving the route here —
+    /// BAR1 per segment, else programming/holding the pair's mailbox via
+    /// `ensure_p2p_peer_id` — makes refusal happen while the old mapping
+    /// is still in place; `map_external`'s own preflight then re-resolves
+    /// the held route and cannot fail on it.
+    fn external_alloc_route(
+        &mut self,
+        gpu_va_space: u64,
+        memory: &RmUserObject,
+        length: u64,
+        offset: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu_va_space, memory, length, offset);
+            Ok(status::OK)
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let backing = match external_object_bounds(memory, length, offset) {
+                Ok(info) => info,
+                Err(st) => return Ok(st),
+            };
+            if !backing.is_video {
+                return Ok(status::OK);
+            }
+            let mem_gpu_id = backing.gpu;
+            let Some(tree) = find_tree_mut(gpu_va_space) else {
+                return Ok(status::INVALID_STATE);
+            };
+            if tree.gpu_id == 0 || mem_gpu_id == tree.gpu_id {
+                return Ok(status::OK);
+            }
+            let (tree_gpu_id, owner) = (tree.gpu_id, tree.owner);
+            let mut peer_id: Option<u8> = None;
+            let preflight = unsafe {
+                rmapi_node::visit_video_range(
+                    memory.client,
+                    memory.object,
+                    offset,
+                    length,
+                    |_cur, seg_phys, seg_len| {
+                        if crate::gsp_route::ga10x_peer_bar1(tree_gpu_id, mem_gpu_id, seg_phys, seg_len)
+                            .is_some()
+                        {
+                            return Ok(());
+                        }
+                        if peer_id.is_none() {
+                            let Some(pid) = rmapi_node::ensure_p2p_peer_id(
+                                owner,
+                                tree_gpu_id,
+                                mem_gpu_id,
+                            ) else {
+                                return Err(status::INVALID_STATE);
+                            };
+                            peer_id = Some(pid);
+                        }
+                        Ok(())
+                    },
+                )
+            };
+            Ok(match preflight {
+                Ok(()) => status::OK,
+                Err(st) => st,
+            })
+        }
+    }
+
     fn map_external(
         &mut self,
         gpu_va_space: u64,
@@ -3686,9 +3759,11 @@ impl Backend for KernelUvmBackend {
                                 return Ok(());
                             }
                             if peer_id.is_none() {
-                                let Some(pid) =
-                                    rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id)
-                                else {
+                                let Some(pid) = rmapi_node::ensure_p2p_peer_id(
+                                    tree.owner,
+                                    tree.gpu_id,
+                                    mem_gpu_id,
+                                ) else {
                                     return Err(status::INVALID_STATE);
                                 };
                                 peer_id = Some(pid);
@@ -5657,6 +5732,11 @@ unsafe fn release_file(file: *mut UvmFile) {
             }
         }
         pools.release_file_pools(owner);
+        // F3: drop this file's GA10x P2P holds now that its peer mappings
+        // are gone; a pair whose last UVM owner this was gets its UVM
+        // reference released (and the deferred mailbox teardown runs).
+        #[cfg(not(nv_rs_edu_guest))]
+        rmapi_node::ga10x_p2p_release_uvm_owner(owner);
         #[cfg(not(feature = "host"))]
         if pending {
             crate::uvm_interface_ffi::queue_backing_reclaim();

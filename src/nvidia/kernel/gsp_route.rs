@@ -12492,7 +12492,11 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
         // slice (nvdriver's translation of stock's BAR1-VA reservation in
         // `kbusAllocP2PMailboxBar1_GM200`); segments intersecting it are not served
         // through the identity window — they take the peer-aperture branch instead.
-        if fw::p2p_segment_hits_mailbox(g.mem.bar1_mapped, vram_off, len) {
+        // JoshyDo PR #1367 F2: the slice exists only where the mailbox is
+        // reserved (Turing/Ampere/Ada), so the refusal is gated on the
+        // owner's `ga10x_p2p_gpu`; on Hopper/Blackwell the top of the
+        // window is ordinary VRAM and stays BAR1-served.
+        if ga10x_p2p_gpu(owner) && fw::p2p_segment_hits_mailbox(g.mem.bar1_mapped, vram_off, len) {
             return None;
         }
         return Some(g.mem.bar1_phys + vram_off);

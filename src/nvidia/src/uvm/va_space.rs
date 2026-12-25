@@ -387,6 +387,21 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
+    /// Peer-route preflight for an external allocation, run with the bounds
+    /// and access preflights, before any overlapping external mapping is
+    /// removed. The default accepts. The kernel backend resolves (and
+    /// holds) the peer route the replacement mapping will need and refuses
+    /// when it cannot be established, so a refused replacement leaves the
+    /// existing mapping intact (JoshyDo PR #1367 F4).
+    fn external_alloc_route(
+        &mut self,
+        _gpu_va_space: u64,
+        _memory: &RmUserObject,
+        _length: u64,
+        _offset: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
     /// `uvm_map_external_allocation_on_gpu` after its address checks, the bounds
     /// preflight, and the removal of overlapping mappings: placement,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
@@ -1865,6 +1880,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let access = backend.external_alloc_access(token, memory, length, offset, &attributes)?;
         if access != status::OK {
             return Ok(Err(access));
+        }
+        // F4: resolve the peer route now, while refusal still leaves the
+        // mapping this call would replace untouched; `map_external`'s own
+        // preflight runs only after that mapping has been removed.
+        let route = backend.external_alloc_route(token, memory, length, offset)?;
+        if route != status::OK {
+            return Ok(Err(route));
         }
         Ok(Ok((gpu, token, attributes)))
     }

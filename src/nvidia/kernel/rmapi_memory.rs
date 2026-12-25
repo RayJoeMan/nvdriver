@@ -430,6 +430,20 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
                 // The doorbell's slot of the window is not video memory.
                 return Err(status::INVALID_ADDRESS);
             }
+            // JoshyDo PR #1367 F7: mirror the single-extent path
+            // (`bar1_window_offset`): the top 512 KiB of a TU102..AD107
+            // BAR1 identity window is the P2P write-mailbox slice, and a
+            // scatter extent over it would alias the mailbox.
+            if crate::gsp_route::ga10x_p2p_gpu(gpu) {
+                let mapped = crate::ga10x::bar1_mapped_end(gpu);
+                if mapped != 0
+                    && nv_rs_core::gpu::ga10x_gsp::p2p_segment_hits_mailbox(
+                        mapped, ext.base, seg_len,
+                    )
+                {
+                    return Err(status::INVALID_ADDRESS);
+                }
+            }
         }
     }
     #[cfg(nv_rs_edu_guest)]
