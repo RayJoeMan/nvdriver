@@ -1639,7 +1639,18 @@ fn finish_address_space_destroy(iface: &mut UvmInterfaceRegistry, va_space: u64)
     // reference released (and the deferred mailbox teardown runs).
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
-        crate::rmapi_node::ga10x_p2p_release_uvm_owner(va_space as usize);
+        // Step 8 (round-8 Item 2): the release now reports whether a
+        // pair it tore down is still retryable teardown-pending.
+        // The retirement scheduling above ran BEFORE this release and
+        // was decided by the page-directory result alone, so when
+        // that succeeded but the mailbox teardown failed, no recovery
+        // pass was ever scheduled for the pair — it depended on an
+        // unrelated drain or a later setup. Schedule the recovery
+        // pass from the release's own outcome here, at the worker
+        // boundary.
+        let p2p_teardown_pending =
+            crate::rmapi_node::ga10x_p2p_release_uvm_owner(va_space as usize);
+        schedule_retirement_retry(p2p_teardown_pending);
     }
     if st != NvStatus::OK { st } else { destroy_st }
 }

@@ -11795,7 +11795,8 @@ pub(crate) fn ga10x_p2p_gpu(gpu: u32) -> bool {
 
 /// Step 7: identity of the GSP-RM session currently serving `gpu`'s P2P
 /// controls — the `(client, subdevice)` pair `ga10x_p2p_ctrl` issues
-/// through, packed into one token. `None` when the endpoint cannot serve
+/// through, packed into one token (Step 8: folded together with the
+/// session's allocator generation; see `p2p_session_token_pack`). `None` when the endpoint cannot serve
 /// a P2P control at all (not a published TU102..AD107 GPU, or its RM
 /// client/subdevice is not established): the same fail-closed condition
 /// under which `ga10x_p2p_ctrl` returns `None`. A pending teardown
@@ -11812,7 +11813,33 @@ pub(crate) fn ga10x_p2p_session_token(gpu: u32) -> Option<u64> {
     if c == 0 || s == 0 {
         return None;
     }
-    Some((u64::from(c) << 32) | u64::from(s))
+    Some(p2p_session_token_pack(c, s, g.mem.generation))
+}
+
+/// Step 8 (round-8 Item 5): packs a P2P session token from the
+/// firmware client/subdevice handles AND the allocator generation of
+/// the session that issued them. The handles alone carry no in-tree
+/// uniqueness guarantee across a GSP-RM restart — they are
+/// firmware-allocated handles reported in `StaticInfo`, and nothing
+/// in-tree documents generation bits or a non-reuse contract — so a
+/// successor session that happens to be issued the same pair would
+/// have matched a pre-restart capture. `generation` is
+/// `Ga10xMem::generation`: a process-global monotonic counter handed
+/// out by `Ga10xMem::init` (never 0, never repeated within a module
+/// load), so a session established after a restart always packs a
+/// different token from the same handles. The mix is injective in
+/// the generation for fixed handles (multiplication by an odd
+/// constant is a bijection on u64), and the result is forced
+/// non-zero: a captured token of 0 means "no session could be
+/// captured" and must never match.
+pub(crate) fn p2p_session_token_pack(client: u32, subdevice: u32, generation: u32) -> u64 {
+    let base = (u64::from(client) << 32) | u64::from(subdevice);
+    let mixed = base ^ u64::from(generation).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if mixed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        mixed
+    }
 }
 
 /// True when `root` is a live kernel-managed VA-space PD3 root owned by GA10x GPU `gpu`.
@@ -12417,6 +12444,22 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
     // Item 1 arch gate: no HSHUB/mailbox programming (and no WREQMB tag
     // writes, which happen inside the one-way setup) off TU102..AD107.
     if !ga10x_p2p_gpu(local) || !ga10x_p2p_gpu(remote) {
+        return Ga10xMailboxSetup::FailedClean;
+    }
+    // Step 8 (round-8 Item 1): this function programs the PCIe P2P
+    // mailbox — HSHUB with `programPciePeerMask`, then the mailbox
+    // LOCAL/REMOTE controls from the endpoints' physical BAR
+    // addresses. It must therefore be authorized by the PCIe rule
+    // itself (`pcie_p2p_allowed`: `force_p2p` and no translating
+    // IOMMU), never by the generic transport check: a reciprocal
+    // NVLink route satisfies `p2p_transport_allowed` without
+    // permitting any PCIe programming, and a caller that fell through
+    // to this firmware path (no usable LiveEngine route) must not
+    // convert NVLink permission into PCIe mailbox programming. This
+    // is the implementation boundary, so the gate holds for every
+    // present and future caller; a genuine NVLink route is served by
+    // the LiveEngine path's NVLink branch, not by this function.
+    if !unsafe { crate::rmapi_node::pcie_p2p_allowed(local, remote) } {
         return Ga10xMailboxSetup::FailedClean;
     }
     let mut hshub_issued = false;

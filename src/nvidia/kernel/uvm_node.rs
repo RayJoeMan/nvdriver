@@ -5038,7 +5038,18 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     };
     if has_pending_free {
         for slot in ranges.iter_mut() {
-            if !slot.pending_free || !slot.unmap_pending {
+            // Step 8 (round-8 Item 4): an unattributed kept range is
+            // skipped outright. Step 7's `matches_tree_for_unmap`
+            // already matches no tree for it, but that left
+            // `all_unmapped` vacuously true, so this loop cleared
+            // `unmap_pending` (and zeroed `base`) on the first pass —
+            // after which the free gate below could free the backing
+            // on a successful flush while a kept tree still held PTEs
+            // to it, and the no-kept-trees catch-all never engaged
+            // because `unmap_pending` was already false. Skipping
+            // keeps the range pending until the catch-all clears it
+            // once no kept tree remains.
+            if !slot.pending_free || !slot.unmap_pending || slot.is_unattributed_kept() {
                 continue;
             }
             let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
@@ -5079,12 +5090,15 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     if has_pending_free {
         // Step 7 catch-all, mirroring the stamp-0 hold release in
         // `ga10x_p2p_drain_transferred_holds`: an unattributed kept
-        // range (stamp 0) never unmaps in the loop above, so its
-        // `unmap_pending` can only clear once no kept tree remains —
-        // at which point no tree can still walk its PTEs (retired
-        // trees took their page tables with them) and the flush check
-        // below is vacuous. Without this, exhaustion-fallback ranges
-        // would leak their backing until module unload.
+        // range (stamp 0) is skipped by the loop above (Step 8 — the
+        // Step 7 text claimed it "never unmaps" there, but the loop
+        // in fact cleared its `unmap_pending` vacuously; see the loop
+        // comment), so its `unmap_pending` can only clear here, once
+        // no kept tree remains — at which point no tree can still
+        // walk its PTEs (retired trees took their page tables with
+        // them) and the flush check below is vacuous. Without this,
+        // exhaustion-fallback ranges would leak their backing until
+        // module unload.
         let any_kept_trees = trees.iter().any(|t| t.active && t.owner == KEPT_OWNER);
         for slot in ranges.iter_mut() {
             if !slot.pending_free {
@@ -8158,6 +8172,55 @@ mod tests {
         assert!(live.matches_tree_for_unmap(&tree));
         tree.owner = 2;
         assert!(!live.matches_tree_for_unmap(&tree));
+    }
+
+    #[test]
+    fn unattributed_kept_range_stays_pending_while_kept_tree_maps_it() {
+        // Step 8 (round-8 Item 4): a stamp-0 (unattributed) kept range
+        // whose flush SUCCEEDS must still not be freed while a kept
+        // tree maps it — its PTEs are cleared only by that tree's
+        // retirement. Pre-fix this test fails: the drain's first loop
+        // matched no tree for unmap, left `all_unmapped` vacuously
+        // true and cleared `unmap_pending`, so the free gate freed
+        // the backing on this very pass.
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        assert!(trees.is_empty() && ranges.is_empty());
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = KEPT_OWNER;
+        tree.closed_owner = 0;
+        tree.gpu_id = 3;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert_eq!(trees.push(tree), Some(0));
+        let (slot, pages) = push_managed_page(ranges, KEPT_OWNER, 0x2_0000_0000);
+        {
+            let range = &mut ranges.as_mut_slice()[slot];
+            range.active = false;
+            range.pending_free = true;
+            range.unmap_pending = true;
+            range.closed_owner = 0;
+            assert!(range.is_unattributed_kept());
+        }
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        drain_deferred_tlb_and_frees(true);
+        let kept = ranges.as_slice()[slot];
+        assert!(
+            kept.pending_free && kept.unmap_pending && kept.cpu_pages == pages,
+            "stamp-0 kept range freed or un-pended while a kept tree still maps it"
+        );
+        // Once no kept tree remains, the catch-all clears
+        // `unmap_pending` and the backing is freed on the next pass.
+        trees.as_mut_slice()[0].active = false;
+        drain_deferred_tlb_and_frees(true);
+        let freed = ranges.as_slice()[slot];
+        assert!(!freed.pending_free && freed.cpu_pages.is_null());
+        ranges.clear_and_free();
+        let mut pools = SemaphorePoolTable::new();
+        trees.as_mut_slice()[0].destroy(&mut pools);
+        trees.clear_and_free();
+        TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
     }
 
     #[test]
