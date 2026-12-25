@@ -1120,6 +1120,13 @@ pub(crate) unsafe fn ensure_p2p_peer_id(
             // the pair: a deferred teardown runs the moment both
             // references are gone.
             if let Some(peer_a) = ga10x_p2p_peer_id_for(local_gpu, remote_gpu) {
+                // Acquire this owner's hold before touching the pair's
+                // reference: if it cannot be recorded (full table), the
+                // hand-out fails with no side effects rather than
+                // returning a peer_id whose owner is untracked.
+                if !ga10x_p2p_uvm_hold(owner, local_gpu, remote_gpu) {
+                    return None;
+                }
                 for (gpu, peer) in [(local_gpu, remote_gpu), (remote_gpu, local_gpu)] {
                     if let Some(e) = ga10x_p2p_entry(gpu) {
                         if let Some(slot) = e
@@ -1135,7 +1142,6 @@ pub(crate) unsafe fn ensure_p2p_peer_id(
                         }
                     }
                 }
-                ga10x_p2p_uvm_hold(owner, local_gpu, remote_gpu);
                 return Some(peer_a);
             }
             let pair = ga10x_p2p_setup(local_gpu, remote_gpu)?;
@@ -1153,7 +1159,15 @@ pub(crate) unsafe fn ensure_p2p_peer_id(
                     }
                 }
             }
-            ga10x_p2p_uvm_hold(owner, local_gpu, remote_gpu);
+            if !ga10x_p2p_uvm_hold(owner, local_gpu, remote_gpu) {
+                // The hold could not be recorded (full table): unwind
+                // the fresh setup's UVM reference instead of handing
+                // out an untracked peer_id. Both refcounts are now
+                // zero, so this runs the deferred hardware teardown
+                // (or marks the pair teardown-pending if it fails).
+                ga10x_p2p_release_uvm(local_gpu, remote_gpu);
+                return None;
+            }
             return Some(pair.0);
         }
         None
@@ -1273,11 +1287,13 @@ impl Ga10xUvmHold {
     };
 }
 
-/// Bounded by construction: at most one entry per (owner, ordered pair);
-/// owners are UVM files / interface VA spaces and ordered pairs are
-/// bounded by `MAX_LIVE_GPUS`. If the table ever fills, the hold is not
-/// recorded and that pair keeps the pre-F3 behaviour (flag cleared only
-/// by the wholesale interface teardown) rather than failing the map.
+/// At most one entry per (owner, ordered pair). The 128 rows are NOT
+/// bounded by construction: owners are per-file / per-VA-space and the
+/// native page-tree collection is dynamically allocated, so more than
+/// 128 (owner, pair) holds can be attempted over a session. Acquisition
+/// is therefore fallible (see `ga10x_p2p_uvm_hold`): a hand-out whose
+/// hold cannot be recorded fails, so a peer_id is never returned with
+/// its owner untracked.
 #[cfg(not(nv_rs_edu_guest))]
 static mut GA10X_P2P_UVM_HOLDS: [Ga10xUvmHold; 128] = [Ga10xUvmHold::EMPTY; 128];
 
@@ -1287,18 +1303,23 @@ fn ga10x_p2p_uvm_holds() -> &'static mut [Ga10xUvmHold; 128] {
 }
 
 /// Records `owner`'s hold on the ordered pair (`local`, `remote`);
-/// idempotent per (owner, pair).
+/// idempotent per (owner, pair). Returns `false` when the hold is not
+/// recorded — a zero owner, or a full table with no row for this
+/// (owner, pair) — in which case the caller must not hand out the
+/// pair's peer_id: an unrecorded owner would be invisible to
+/// `ga10x_p2p_release_uvm_owner`, so the pair's UVM reference could be
+/// dropped under its live PTEs (or never dropped at all).
 #[cfg(not(nv_rs_edu_guest))]
-fn ga10x_p2p_uvm_hold(owner: usize, local: u32, remote: u32) {
+fn ga10x_p2p_uvm_hold(owner: usize, local: u32, remote: u32) -> bool {
     if owner == 0 {
-        return;
+        return false;
     }
     let holds = ga10x_p2p_uvm_holds();
     if holds
         .iter()
         .any(|h| h.owner == owner && h.local_gpu_id == local && h.remote_gpu_id == remote)
     {
-        return;
+        return true;
     }
     if let Some(slot) = holds.iter_mut().find(|h| h.owner == 0) {
         *slot = Ga10xUvmHold {
@@ -1306,6 +1327,9 @@ fn ga10x_p2p_uvm_hold(owner: usize, local: u32, remote: u32) {
             local_gpu_id: local,
             remote_gpu_id: remote,
         };
+        true
+    } else {
+        false
     }
 }
 
@@ -1330,6 +1354,39 @@ fn ga10x_p2p_uvm_forget_pair(a: u32, b: u32) {
         {
             *h = Ga10xUvmHold::EMPTY;
         }
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+mod uvm_hold_tests {
+    use super::{ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold, ga10x_p2p_uvm_holds, Ga10xUvmHold};
+
+    /// The full-table path of the F3 hold acquisition: once all 128
+    /// rows are recorded, a new owner's hold must FAIL (the peer_id
+    /// hand-out in `ensure_p2p_peer_id` depends on it), while an
+    /// already-recorded owner stays idempotent and rows freed by
+    /// `ga10x_p2p_uvm_forget_pair` become usable again.
+    #[test]
+    fn uvm_hold_acquisition_fails_when_the_table_is_full() {
+        let _lock = super::lock_test_engine_pool();
+        for h in ga10x_p2p_uvm_holds().iter_mut() {
+            *h = Ga10xUvmHold::EMPTY;
+        }
+        let (local, remote) = (11, 22);
+        // Fill every row with a distinct owner on the same pair.
+        for i in 0..128usize {
+            assert!(ga10x_p2p_uvm_hold(0x1000 + i, local, remote));
+        }
+        // A 129th owner cannot be recorded...
+        assert!(!ga10x_p2p_uvm_hold(0x9999, local, remote));
+        // ...an already-recorded owner is idempotent even when full...
+        assert!(ga10x_p2p_uvm_hold(0x1000, local, remote));
+        // ...and a zero owner is never recorded.
+        assert!(!ga10x_p2p_uvm_hold(0, local, remote));
+        // Freeing the pair's rows makes room again.
+        ga10x_p2p_uvm_forget_pair(local, remote);
+        assert!(ga10x_p2p_uvm_hold(0x9999, local, remote));
+        ga10x_p2p_uvm_forget_pair(local, remote);
     }
 }
 

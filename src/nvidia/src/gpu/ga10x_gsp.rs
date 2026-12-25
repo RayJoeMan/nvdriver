@@ -9453,6 +9453,31 @@ mod q156_p2p_tests {
     }
 
     #[test]
+    fn q156_mailbox_slice_follows_the_static_bar1_part() {
+        // #1913 (h4rm0n1c on PR #1367): for Turing-Ada GPUs whose BAR1
+        // is smaller than VRAM, `bar1_mapped` is only the static part at
+        // the start of BAR1, and the mailbox sits at the top of that
+        // part. TU106 with a 256 MiB BAR1: client memory from 98 MiB,
+        // static part ending at 106 MiB, so the slice is
+        // [105.5 MiB, 106 MiB) — not the top of the full BAR1.
+        let static_part = 106 * 1024 * 1024u64;
+        assert_eq!(
+            p2p_mailbox_offset(static_part),
+            Some(static_part - P2P_MAILBOX_BYTES)
+        );
+        assert!(p2p_segment_hits_mailbox(
+            static_part,
+            static_part - P2P_MAILBOX_BYTES,
+            P2P_MAILBOX_BYTES
+        ));
+        assert!(!p2p_segment_hits_mailbox(
+            static_part,
+            98 * 1024 * 1024,
+            16 * 1024
+        ));
+    }
+
+    #[test]
     fn q156_mailbox_offset_is_capped_at_stock_limit_on_rebar() {
         // ReBAR window far above stock's 16 GiB mailbox limit: the mailbox
         // sits at the top of the capped window, not at the top of BAR1.
