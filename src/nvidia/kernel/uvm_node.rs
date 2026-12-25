@@ -4839,6 +4839,16 @@ impl ManagedRange {
 
 static NEXT_CLOSED_OWNER: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
 
+/// Mints the retirement identity for the file now closing, skipping
+/// identities still in use on any carrier. On total exhaustion (every
+/// non-zero identity in use) returns 0 — the no-stamp value: the close
+/// still completes, the file's trees and ranges are stamped 0, and its
+/// transferred holds carry stamp 0, which every consumer already
+/// treats conservatively (the drain releases stamp-0 holds only via
+/// its no-kept-trees catch-all, and `closed_owner` 0 never reads as
+/// another file's identity). Reusing a live identity would merge two
+/// files' drains; spinning for one would hang the close path, which
+/// runs with both the RM node mutex and the UVM mutex held.
 fn next_closed_owner() -> u16 {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
@@ -4851,21 +4861,29 @@ fn next_closed_owner() -> u16 {
             in_use
         },
     )
+    .unwrap_or(0)
 }
 
-/// Draws candidates from `draw` until one is neither 0 nor in use, and
-/// returns it. Termination: the in-use identities are bounded by the
-/// kept trees plus the pending-free kept ranges plus the 128 rows of
-/// the transferred-hold table — all far below the 65535 non-zero
-/// identities — and every draw advances the shared counter, so a free
-/// identity is reached within (in-use count + 1) draws.
-fn next_closed_owner_with(mut draw: impl FnMut() -> u16, in_use: impl Fn(u16) -> bool) -> u16 {
-    loop {
+/// Draws candidates from `draw` until one is neither 0 nor in use and
+/// returns it, or `None` after one full cycle of draws (65,536) with
+/// no free identity — every non-zero identity in use. The bound is
+/// exact, not a heuristic: `draw` advances the shared counter by one
+/// per call, so 65,536 draws visit every `u16` value exactly once and
+/// a free identity, if one exists, is always reached within the cycle.
+/// The scan must stay bounded: no table in the tree caps retained kept
+/// trees below 65,535 (`PAGE_TREES` grows dynamically in `alloc_tree`
+/// and the RM client/resource slabs are unbounded), so exhaustion is
+/// reachable in principle, and the pre-fix unbounded loop would have
+/// spun forever on this path with both the RM node mutex and the UVM
+/// mutex held, hanging every later close and drain.
+fn next_closed_owner_with(mut draw: impl FnMut() -> u16, in_use: impl Fn(u16) -> bool) -> Option<u16> {
+    for _ in 0..=u16::MAX {
         let id = draw();
         if id != 0 && !in_use(id) {
-            return id;
+            return Some(id);
         }
     }
+    None
 }
 
 /// True when retirement identity `id` is still carried by a kept tree
@@ -5793,17 +5811,28 @@ unsafe fn release_file(file: *mut UvmFile) {
         // deferred drain releases them per retirement identity once
         // the file's kept trees retire.
         #[cfg(not(nv_rs_edu_guest))]
+        let mut teardown_pending = false;
+        #[cfg(not(nv_rs_edu_guest))]
         if pending || closed_file_retains_trees(trees.as_slice(), closed_id) {
             rmapi_node::ga10x_p2p_transfer_uvm_owner(owner, KEPT_OWNER, closed_id);
         } else {
             rmapi_node::ga10x_p2p_release_uvm_owner(owner);
+            // A last-hold teardown that still fails leaves the pair's
+            // slots teardown-pending with the holds already gone, so
+            // nothing in this release retries them: sweep the peer
+            // table now, and if a slot is still pending, schedule the
+            // deferred drain below (`queue_backing_reclaim`), whose
+            // passes keep sweeping until the teardown confirms.
+            teardown_pending = rmapi_node::ga10x_p2p_retry_pending_teardowns_all();
         }
+        #[cfg(nv_rs_edu_guest)]
+        let teardown_pending = false;
         #[cfg(not(feature = "host"))]
-        if pending {
+        if pending || teardown_pending {
             crate::uvm_interface_ffi::queue_backing_reclaim();
         }
         #[cfg(feature = "host")]
-        let _ = pending;
+        let _ = (pending, teardown_pending);
         drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
@@ -5812,15 +5841,18 @@ unsafe fn release_file(file: *mut UvmFile) {
 /// The deferred drain's retry decision: the worker must run again when
 /// any outcome of the pass still has work behind it — a removal still
 /// pending, an `UNSET` still unconfirmed, a managed flush still asking
-/// for a retry, or the per-identity live-set collection failing, whose
-/// skipped hold release is only safe while a later pass retries it.
+/// for a retry, the per-identity live-set collection failing, whose
+/// skipped hold release is only safe while a later pass retries it, or
+/// a P2P slot still teardown-pending after the pass's retry sweep,
+/// whose peer capacity is only recovered by a later confirming sweep.
 fn drain_retry_needed(
     removal_pending: bool,
     pending_unset: bool,
     flush_retry: bool,
     collection_oom: bool,
+    teardown_pending: bool,
 ) -> bool {
-    removal_pending || pending_unset || flush_retry || collection_oom
+    removal_pending || pending_unset || flush_retry || collection_oom || teardown_pending
 }
 
 /// Drains deferred GPU TLB flushes and page frees. True when the deferred worker should run
@@ -5896,7 +5928,25 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
             };
             #[cfg(nv_rs_edu_guest)]
             let collection_oom = false;
-            drain_retry_needed(removal_pending, pending_unset, flush_retry, collection_oom)
+            // Retry teardown-pending P2P slots: a failed last-hold
+            // teardown left the pair's slots pending with the holds
+            // already released, so re-running the hold drain above
+            // cannot retry them — only this sweep can. A slot still
+            // pending afterwards folds into the return value, so the
+            // C worker reschedules and the sweep runs again instead of
+            // the slots stranding until an unrelated P2P setup happens
+            // to touch one of the pair's GPUs.
+            #[cfg(not(nv_rs_edu_guest))]
+            let teardown_pending = rmapi_node::ga10x_p2p_retry_pending_teardowns_all();
+            #[cfg(nv_rs_edu_guest)]
+            let teardown_pending = false;
+            drain_retry_needed(
+                removal_pending,
+                pending_unset,
+                flush_retry,
+                collection_oom,
+                teardown_pending,
+            )
         })
     }
 }
@@ -7977,11 +8027,20 @@ mod tests {
     fn drain_retry_needed_includes_collection_oom() {
         // A failed live-set collection alone must reschedule the worker:
         // it is the only signal that retries the skipped hold release.
-        assert!(drain_retry_needed(false, false, false, true));
-        assert!(drain_retry_needed(true, false, false, false));
-        assert!(drain_retry_needed(false, true, false, false));
-        assert!(drain_retry_needed(false, false, true, false));
-        assert!(!drain_retry_needed(false, false, false, false));
+        assert!(drain_retry_needed(false, false, false, true, false));
+        assert!(drain_retry_needed(true, false, false, false, false));
+        assert!(drain_retry_needed(false, true, false, false, false));
+        assert!(drain_retry_needed(false, false, true, false, false));
+        assert!(!drain_retry_needed(false, false, false, false, false));
+    }
+
+    #[test]
+    fn drain_retry_needed_includes_teardown_pending() {
+        // A P2P slot still teardown-pending after the drain's retry
+        // sweep alone must reschedule the worker: the sweep is the
+        // only retry left for it, since its holds are already gone.
+        assert!(drain_retry_needed(false, false, false, false, true));
+        assert!(!drain_retry_needed(false, false, false, false, false));
     }
 
     #[test]
@@ -8015,7 +8074,45 @@ mod tests {
         let candidates = [0u16, 5, 6, 7];
         let mut iter = candidates.into_iter();
         let id = next_closed_owner_with(|| iter.next().unwrap(), |c| c == 5 || c == 6);
-        assert_eq!(id, 7);
+        assert_eq!(id, Some(7));
+    }
+
+    #[test]
+    fn next_closed_owner_with_returns_none_on_total_exhaustion() {
+        // Every candidate in use: the scan must stop after exactly one
+        // full cycle of draws instead of spinning (the pre-fix loop
+        // was unbounded and would hang on this input — this test is
+        // new-surface, as the helper's return type changes with the
+        // fix, so there is no pre-fix code it could fail against).
+        let mut draws = 0u32;
+        let mut next = 0u16;
+        let id = next_closed_owner_with(
+            || {
+                draws += 1;
+                let v = next;
+                next = next.wrapping_add(1);
+                v
+            },
+            |_| true,
+        );
+        assert_eq!(id, None);
+        assert_eq!(draws, 65_536);
+    }
+
+    #[test]
+    fn next_closed_owner_with_finds_the_one_free_identity_in_a_full_cycle() {
+        // The bound is a full cycle, not a heuristic cap: with only the
+        // last-drawn identity free, issuance still reaches it.
+        let mut next = 0u16;
+        let id = next_closed_owner_with(
+            || {
+                let v = next;
+                next = next.wrapping_add(1);
+                v
+            },
+            |c| c != u16::MAX,
+        );
+        assert_eq!(id, Some(u16::MAX));
     }
 
     #[test]

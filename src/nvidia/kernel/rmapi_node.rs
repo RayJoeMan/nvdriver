@@ -1422,7 +1422,8 @@ mod uvm_hold_tests {
     use super::{
         ga10x_p2p_drain_transferred_holds, ga10x_p2p_entry, ga10x_p2p_entry_or_new,
         ga10x_p2p_release_uvm_owner, ga10x_p2p_retirement_in_use,
-        ga10x_p2p_retry_pending_teardowns, ga10x_p2p_transfer_uvm_owner,
+        ga10x_p2p_retry_pending_teardowns, ga10x_p2p_retry_pending_teardowns_all,
+        ga10x_p2p_transfer_uvm_owner,
         ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold, ga10x_p2p_uvm_holds,
         ga10x_p2p_uvm_pair_held, retirement_in_use_in, Ga10xP2pSlot, Ga10xUvmHold,
     };
@@ -1634,6 +1635,30 @@ mod uvm_hold_tests {
         e.slots = [Ga10xP2pSlot::EMPTY; 8];
         e.gpu_id = 0;
     }
+
+    #[test]
+    fn p2p_retry_pending_teardowns_all_reports_still_pending() {
+        let _lock = super::lock_test_engine_pool();
+        // GPU 77 is not live in the host harness, so its pending slot's
+        // teardown keeps failing: the all-GPU sweep the deferred drain
+        // and the file-release path now call must report the slot as
+        // still pending (the drain folds that into its retry return),
+        // and must report no pending work once the slot is gone.
+        let e = ga10x_p2p_entry_or_new(77).unwrap();
+        e.slots[0] = Ga10xP2pSlot {
+            remote_gpu_id: 88,
+            remote_peer_id: 0,
+            refcount: 0,
+            uvm_refcount: 0,
+            teardown_pending: true,
+        };
+        assert!(ga10x_p2p_retry_pending_teardowns_all());
+        let e = ga10x_p2p_entry(77).unwrap();
+        assert!(e.slots[0].teardown_pending);
+        e.slots = [Ga10xP2pSlot::EMPTY; 8];
+        e.gpu_id = 0;
+        assert!(!ga10x_p2p_retry_pending_teardowns_all());
+    }
 }
 
 /// Q156: `local`'s peer_id for the GA10x pair (`local`, `remote`), if the pair is
@@ -1671,6 +1696,35 @@ fn ga10x_p2p_reclaim_empty(gpu: u32) {
 /// a failed rollback must not strand peer capacity until the identical
 /// pair happens to be requested again. A slot whose teardown still
 /// fails stays pending and is never freed here.
+/// `pub(crate)` sweep over every GPU in the peer table: retries each
+/// entry's teardown-pending slots (see
+/// `ga10x_p2p_retry_pending_teardowns`) and returns `true` while any
+/// slot is still teardown-pending afterwards. The deferred UVM drain
+/// and the UVM file-release path call this because re-running the hold
+/// drain cannot retry a failed last-hold teardown — the holds are
+/// already gone by then — so without a sweep the slots strand, holding
+/// peer capacity, until an unrelated setup touches one of the pair's
+/// GPUs.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn ga10x_p2p_retry_pending_teardowns_all() -> bool {
+    let mut gpus = [0u32; crate::rmapi_engine::MAX_LIVE_GPUS];
+    let mut count = 0usize;
+    for e in ga10x_p2p_table().iter() {
+        if e.gpu_id != 0 {
+            gpus[count] = e.gpu_id;
+            count += 1;
+        }
+    }
+    for &gpu in &gpus[..count] {
+        ga10x_p2p_retry_pending_teardowns(gpu);
+    }
+    ga10x_p2p_table().iter().any(|e| {
+        e.slots
+            .iter()
+            .any(|s| s.teardown_pending && s.remote_gpu_id != 0)
+    })
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn ga10x_p2p_retry_pending_teardowns(gpu: u32) {
     for pa in 0..8u8 {
