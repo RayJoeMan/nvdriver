@@ -1276,6 +1276,11 @@ struct Ga10xUvmHold {
     owner: usize,
     local_gpu_id: u32,
     remote_gpu_id: u32,
+    /// Retirement identity of the closed file whose kept trees this hold
+    /// was transferred for (`0`: a live hold, not transferred). Set by
+    /// `ga10x_p2p_transfer_uvm_owner`; the deferred drain releases
+    /// transferred holds per identity as each closed file's trees retire.
+    retirement: u16,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1284,10 +1289,11 @@ impl Ga10xUvmHold {
         owner: 0,
         local_gpu_id: 0,
         remote_gpu_id: 0,
+        retirement: 0,
     };
 }
 
-/// At most one entry per (owner, ordered pair). The 128 rows are NOT
+/// At most one entry per (owner, unordered pair). The 128 rows are NOT
 /// bounded by construction: owners are per-file / per-VA-space and the
 /// native page-tree collection is dynamically allocated, so more than
 /// 128 (owner, pair) holds can be attempted over a session. Acquisition
@@ -1302,7 +1308,7 @@ fn ga10x_p2p_uvm_holds() -> &'static mut [Ga10xUvmHold; 128] {
     unsafe { &mut *ptr::addr_of_mut!(GA10X_P2P_UVM_HOLDS) }
 }
 
-/// Records `owner`'s hold on the ordered pair (`local`, `remote`);
+/// Records `owner`'s hold on the pair (`local`, `remote`);
 /// idempotent per (owner, pair). Returns `false` when the hold is not
 /// recorded — a zero owner, or a full table with no row for this
 /// (owner, pair) — in which case the caller must not hand out the
@@ -1315,10 +1321,11 @@ fn ga10x_p2p_uvm_hold(owner: usize, local: u32, remote: u32) -> bool {
         return false;
     }
     let holds = ga10x_p2p_uvm_holds();
-    if holds
-        .iter()
-        .any(|h| h.owner == owner && h.local_gpu_id == local && h.remote_gpu_id == remote)
-    {
+    if holds.iter().any(|h| {
+        h.owner == owner
+            && ((h.local_gpu_id == local && h.remote_gpu_id == remote)
+                || (h.local_gpu_id == remote && h.remote_gpu_id == local))
+    }) {
         return true;
     }
     if let Some(slot) = holds.iter_mut().find(|h| h.owner == 0) {
@@ -1326,6 +1333,7 @@ fn ga10x_p2p_uvm_hold(owner: usize, local: u32, remote: u32) -> bool {
             owner,
             local_gpu_id: local,
             remote_gpu_id: remote,
+            retirement: 0,
         };
         true
     } else {
@@ -1357,14 +1365,16 @@ fn ga10x_p2p_uvm_forget_pair(a: u32, b: u32) {
     }
 }
 
-/// Moves every hold recorded for `owner` to `new_owner`, dropping a row
-/// whose (pair) `new_owner` already holds. Used when a closing UVM
-/// file's page trees are kept for deferred retirement: the file's holds
-/// are re-keyed to the kept-tree owner so the pair's UVM reference
-/// outlives the close, and the deferred drain releases them under the
-/// new owner once the last kept tree retires.
+/// Moves every hold recorded for `owner` to `new_owner`, stamping each
+/// moved row with the closed file's retirement identity `retirement`
+/// and dropping a row whose (unordered pair, `retirement`) `new_owner`
+/// already holds. Used when a closing UVM file's page trees are kept
+/// for deferred retirement: the file's holds are re-keyed to the
+/// kept-tree owner so the pair's UVM reference outlives the close, and
+/// the deferred drain releases them per retirement identity as the
+/// closed file's kept trees retire.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn ga10x_p2p_transfer_uvm_owner(owner: usize, new_owner: usize) {
+pub(crate) fn ga10x_p2p_transfer_uvm_owner(owner: usize, new_owner: usize, retirement: u16) {
     if owner == 0 || new_owner == 0 || owner == new_owner {
         return;
     }
@@ -1375,12 +1385,16 @@ pub(crate) fn ga10x_p2p_transfer_uvm_owner(owner: usize, new_owner: usize) {
         }
         let (local, remote) = (holds[i].local_gpu_id, holds[i].remote_gpu_id);
         let dup = holds.iter().any(|h| {
-            h.owner == new_owner && h.local_gpu_id == local && h.remote_gpu_id == remote
+            h.owner == new_owner
+                && h.retirement == retirement
+                && ((h.local_gpu_id == local && h.remote_gpu_id == remote)
+                    || (h.local_gpu_id == remote && h.remote_gpu_id == local))
         });
         if dup {
             holds[i] = Ga10xUvmHold::EMPTY;
         } else {
             holds[i].owner = new_owner;
+            holds[i].retirement = retirement;
         }
     }
 }
@@ -1388,8 +1402,10 @@ pub(crate) fn ga10x_p2p_transfer_uvm_owner(owner: usize, new_owner: usize) {
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 mod uvm_hold_tests {
     use super::{
+        ga10x_p2p_drain_transferred_holds, ga10x_p2p_entry, ga10x_p2p_entry_or_new,
+        ga10x_p2p_release_uvm_owner, ga10x_p2p_retry_pending_teardowns,
         ga10x_p2p_transfer_uvm_owner, ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold,
-        ga10x_p2p_uvm_holds, ga10x_p2p_uvm_pair_held, Ga10xUvmHold,
+        ga10x_p2p_uvm_holds, ga10x_p2p_uvm_pair_held, Ga10xP2pSlot, Ga10xUvmHold,
     };
 
     /// The full-table path of the F3 hold acquisition: once all 128
@@ -1430,7 +1446,15 @@ mod uvm_hold_tests {
         assert!(ga10x_p2p_uvm_hold(owner_a, 11, 22));
         assert!(ga10x_p2p_uvm_hold(owner_a, 11, 33));
         assert!(ga10x_p2p_uvm_hold(owner_k, 11, 22));
-        ga10x_p2p_transfer_uvm_owner(owner_a, owner_k);
+        // The duplicate drop is scoped to the retirement stamp being
+        // applied: stamp the destination's existing row with the stamp
+        // the transfer will use, so its (11, 22) row is the duplicate.
+        for h in ga10x_p2p_uvm_holds().iter_mut() {
+            if h.owner == owner_k {
+                h.retirement = 7;
+            }
+        }
+        ga10x_p2p_transfer_uvm_owner(owner_a, owner_k, 7);
         let holds = ga10x_p2p_uvm_holds();
         assert!(holds.iter().all(|h| h.owner != owner_a));
         let count_k = |local: u32, remote: u32| {
@@ -1446,9 +1470,9 @@ mod uvm_hold_tests {
         assert!(ga10x_p2p_uvm_pair_held(11, 22));
         assert!(ga10x_p2p_uvm_pair_held(11, 33));
         // Zero / identity transfers are no-ops.
-        ga10x_p2p_transfer_uvm_owner(0, owner_k);
-        ga10x_p2p_transfer_uvm_owner(owner_k, 0);
-        ga10x_p2p_transfer_uvm_owner(owner_k, owner_k);
+        ga10x_p2p_transfer_uvm_owner(0, owner_k, 7);
+        ga10x_p2p_transfer_uvm_owner(owner_k, 0, 7);
+        ga10x_p2p_transfer_uvm_owner(owner_k, owner_k, 7);
         let holds = ga10x_p2p_uvm_holds();
         assert_eq!(
             holds
@@ -1459,6 +1483,112 @@ mod uvm_hold_tests {
         );
         ga10x_p2p_uvm_forget_pair(11, 22);
         ga10x_p2p_uvm_forget_pair(11, 33);
+    }
+
+    #[test]
+    fn uvm_release_owner_drops_only_that_owners_holds() {
+        let _lock = super::lock_test_engine_pool();
+        for h in ga10x_p2p_uvm_holds().iter_mut() {
+            *h = Ga10xUvmHold::EMPTY;
+        }
+        let (owner_a, owner_b) = (0xAAAAusize, 0xBBBBusize);
+        assert!(ga10x_p2p_uvm_hold(owner_a, 11, 22));
+        assert!(ga10x_p2p_uvm_hold(owner_a, 33, 44));
+        assert!(ga10x_p2p_uvm_hold(owner_b, 11, 22));
+        unsafe { ga10x_p2p_release_uvm_owner(owner_a) };
+        let holds = ga10x_p2p_uvm_holds();
+        assert!(holds.iter().all(|h| h.owner != owner_a));
+        assert!(!ga10x_p2p_uvm_pair_held(33, 44));
+        assert!(ga10x_p2p_uvm_pair_held(11, 22));
+        unsafe { ga10x_p2p_release_uvm_owner(owner_b) };
+        assert!(!ga10x_p2p_uvm_pair_held(11, 22));
+        assert!(ga10x_p2p_uvm_holds().iter().all(|h| h.owner == 0));
+    }
+
+    #[test]
+    fn uvm_hold_unordered_pair_dedupes() {
+        let _lock = super::lock_test_engine_pool();
+        for h in ga10x_p2p_uvm_holds().iter_mut() {
+            *h = Ga10xUvmHold::EMPTY;
+        }
+        let (owner_a, owner_k) = (0xAAAAusize, 0xFFFFusize);
+        assert!(ga10x_p2p_uvm_hold(owner_a, 11, 22));
+        // The reversed direction is the same pair for the same owner:
+        // idempotent, and still exactly one row.
+        assert!(ga10x_p2p_uvm_hold(owner_a, 22, 11));
+        assert_eq!(
+            ga10x_p2p_uvm_holds()
+                .iter()
+                .filter(|h| h.owner == owner_a)
+                .count(),
+            1
+        );
+        // Transfer: the destination already holds the reversed pair
+        // under the same retirement stamp, so the moved row drops.
+        assert!(ga10x_p2p_uvm_hold(owner_k, 22, 11));
+        for h in ga10x_p2p_uvm_holds().iter_mut() {
+            if h.owner == owner_k {
+                h.retirement = 9;
+            }
+        }
+        ga10x_p2p_transfer_uvm_owner(owner_a, owner_k, 9);
+        let holds = ga10x_p2p_uvm_holds();
+        assert!(holds.iter().all(|h| h.owner != owner_a));
+        assert_eq!(
+            holds.iter().filter(|h| h.owner == owner_k).count(),
+            1
+        );
+        ga10x_p2p_uvm_forget_pair(11, 22);
+    }
+
+    #[test]
+    fn uvm_transferred_holds_drain_per_retirement_identity() {
+        let _lock = super::lock_test_engine_pool();
+        for h in ga10x_p2p_uvm_holds().iter_mut() {
+            *h = Ga10xUvmHold::EMPTY;
+        }
+        let (owner_a, owner_b, owner_k) = (0xAAAAusize, 0xBBBBusize, 0xFFFFusize);
+        assert!(ga10x_p2p_uvm_hold(owner_a, 11, 22));
+        assert!(ga10x_p2p_uvm_hold(owner_a, 33, 44));
+        assert!(ga10x_p2p_uvm_hold(owner_b, 11, 22));
+        ga10x_p2p_transfer_uvm_owner(owner_a, owner_k, 5);
+        ga10x_p2p_transfer_uvm_owner(owner_b, owner_k, 9);
+        // Stamp 9 is still live; stamp 5's rows drain.
+        unsafe { ga10x_p2p_drain_transferred_holds(owner_k, &[9], true) };
+        assert!(!ga10x_p2p_uvm_pair_held(33, 44));
+        assert!(ga10x_p2p_uvm_pair_held(11, 22));
+        let holds = ga10x_p2p_uvm_holds();
+        assert!(holds
+            .iter()
+            .all(|h| !(h.owner == owner_k && h.retirement == 5)));
+        assert!(holds
+            .iter()
+            .any(|h| h.owner == owner_k && h.retirement == 9));
+        // No kept trees remain: everything drains.
+        unsafe { ga10x_p2p_drain_transferred_holds(owner_k, &[], false) };
+        assert!(!ga10x_p2p_uvm_pair_held(11, 22));
+        assert!(ga10x_p2p_uvm_holds().iter().all(|h| h.owner == 0));
+    }
+
+    #[test]
+    fn p2p_retry_pending_teardowns_never_frees_unconfirmed() {
+        let _lock = super::lock_test_engine_pool();
+        // GPU 77 is not live in the host harness, so the mailbox
+        // teardown cleanly returns false: the slot must stay pending.
+        let e = ga10x_p2p_entry_or_new(77).unwrap();
+        e.slots[0] = Ga10xP2pSlot {
+            remote_gpu_id: 88,
+            remote_peer_id: 0,
+            refcount: 0,
+            uvm_refcount: 0,
+            teardown_pending: true,
+        };
+        ga10x_p2p_retry_pending_teardowns(77);
+        let e = ga10x_p2p_entry(77).unwrap();
+        assert_eq!(e.slots[0].remote_gpu_id, 88);
+        assert!(e.slots[0].teardown_pending);
+        e.slots = [Ga10xP2pSlot::EMPTY; 8];
+        e.gpu_id = 0;
     }
 }
 
@@ -1499,7 +1629,39 @@ fn ga10x_p2p_reclaim_empty(gpu: u32) {
 /// control leaves no pair state behind, and `None` is returned. Exception:
 /// a setup whose rollback itself fails (`FailedPending`) leaves both slots
 /// behind as zero-reference teardown-pending, so a later setup/release can
-/// retry the teardown instead of programming over a live mailbox.
+/// retry the teardown instead of programming over a live mailbox. The head
+/// of every setup also sweeps both GPUs' teardown-pending slots (see
+/// `ga10x_p2p_retry_pending_teardowns`), so a stranded slot's recovery
+/// owner is the next setup that touches either of its GPUs.
+/// Retries every teardown-pending slot on `gpu`, freeing the slots whose
+/// teardown now confirms. Called at the head of `ga10x_p2p_setup` for
+/// both GPUs: a pending slot's recovery owner is the next setup that
+/// touches either of its GPUs, not only a re-setup of the same pair —
+/// a failed rollback must not strand peer capacity until the identical
+/// pair happens to be requested again. A slot whose teardown still
+/// fails stays pending and is never freed here.
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_retry_pending_teardowns(gpu: u32) {
+    for pa in 0..8u8 {
+        let Some((remote, pb)) = (match ga10x_p2p_entry(gpu) {
+            Some(e) => {
+                let sl = e.slots[pa as usize];
+                if sl.teardown_pending && sl.remote_gpu_id != 0 {
+                    Some((sl.remote_gpu_id, sl.remote_peer_id))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }) else {
+            continue;
+        };
+        if ga10x_p2p_try_teardown(gpu, pa, remote, pb) {
+            ga10x_p2p_free_slots(gpu, pa, remote, pb);
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)> {
     unsafe {
@@ -1509,6 +1671,12 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
         if !crate::gsp_route::ga10x_p2p_gpu(local) || !crate::gsp_route::ga10x_p2p_gpu(remote) {
             return None;
         }
+        // Item 4 recovery sweep: retry every teardown-pending slot on
+        // both GPUs, so a stranded slot is recovered by the next setup
+        // touching either GPU, not only by a re-setup of the same pair.
+        // The exact-pair block below remains the hard gate for this pair.
+        ga10x_p2p_retry_pending_teardowns(local);
+        ga10x_p2p_retry_pending_teardowns(remote);
         // Item 4: a slot kept by a failed teardown blocks re-setup until a
         // retry of the teardown succeeds; never program over a live mailbox.
         if let Some(e) = ga10x_p2p_entry(local) {
@@ -1777,23 +1945,39 @@ pub(crate) unsafe fn ga10x_p2p_release_uvm(local: u32, remote: u32) {
 /// wholesale interface teardown, never per mapping.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_p2p_release_uvm_owner(owner: usize) {
+    unsafe { ga10x_p2p_release_holds(owner, 0) }
+}
+
+/// Drops `owner`'s holds whose retirement stamp matches `retirement`
+/// (`0` matches every row of the owner — the legacy whole-owner
+/// release). For each pair whose last hold this was, the pair-level
+/// UVM reference is released via `ga10x_p2p_release_uvm`; a pair
+/// another owner (or another retirement identity) still holds keeps
+/// its reference.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn ga10x_p2p_release_holds(owner: usize, retirement: u16) {
     if owner == 0 {
         return;
     }
-    // Collect this owner's ordered pairs first (at most
+    // Collect this owner's pairs first (at most
     // MAX_LIVE_GPUS * (MAX_LIVE_GPUS - 1) exist), drop the entries, then
     // release the pairs no owner holds any more.
     // The direct `[(0u32, 0u32); 64]` fill lowers to a GOT-addressed
     // memset libcall, which the repo module gate rejects and the kernel
-    // loader would refuse at insmod; the buffer is therefore created
-    // uninitialized and zeroed/stored/read through the le::idx idiom
-    // (src/nvidia/src/le.rs), matching the repo's prescribed pattern.
+    // loader would refuse at insmod. The buffer is therefore zeroed
+    // byte-by-byte through its raw pointer (black_box'd, the le::idx
+    // idiom of src/nvidia/src/le.rs) BEFORE any reference is formed —
+    // `assume_init_mut` on uninitialized memory would be UB — and only
+    // then used through le::idx.
     let mut pair_bytes = core::mem::MaybeUninit::<[u8; 64 * 8]>::uninit();
+    let base = pair_bytes.as_mut_ptr().cast::<u8>();
+    for i in 0..64 * 8 {
+        unsafe { base.add(i).write(core::hint::black_box(0u8)) };
+    }
     let pair_bytes = unsafe { pair_bytes.assume_init_mut() };
-    nv_rs_core::le::idx::zero(pair_bytes);
     let mut count = 0usize;
     for h in ga10x_p2p_uvm_holds().iter_mut() {
-        if h.owner == owner {
+        if h.owner == owner && (retirement == 0 || h.retirement == retirement) {
             if count < 64 {
                 nv_rs_core::le::idx::put_u32(pair_bytes, count * 8, h.local_gpu_id);
                 nv_rs_core::le::idx::put_u32(pair_bytes, count * 8 + 4, h.remote_gpu_id);
@@ -1808,6 +1992,35 @@ pub(crate) unsafe fn ga10x_p2p_release_uvm_owner(owner: usize) {
         if !ga10x_p2p_uvm_pair_held(local, remote) {
             unsafe { ga10x_p2p_release_uvm(local, remote) };
         }
+    }
+}
+
+/// Drains the holds transferred to `kept_owner` per retirement
+/// identity: every stamp no longer in `live` (the closed_owner
+/// identities of the still-active kept trees) is released, so one
+/// closed file's holds drop as soon as its own trees retire instead
+/// of waiting for every kept tree. When no kept tree remains at all
+/// (`any_kept_trees` false), every remaining row of `kept_owner` is
+/// released, as the pre-identity drain did.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_p2p_drain_transferred_holds(
+    kept_owner: usize,
+    live: &[u16],
+    any_kept_trees: bool,
+) {
+    loop {
+        let next = ga10x_p2p_uvm_holds()
+            .iter()
+            .filter(|h| h.owner == kept_owner && h.retirement != 0 && !live.contains(&h.retirement))
+            .map(|h| h.retirement)
+            .next();
+        match next {
+            Some(stamp) => unsafe { ga10x_p2p_release_holds(kept_owner, stamp) },
+            None => break,
+        }
+    }
+    if !any_kept_trees {
+        unsafe { ga10x_p2p_release_holds(kept_owner, 0) };
     }
 }
 
@@ -8192,7 +8405,11 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
 /// on a dynamic-BAR1 GPU (e.g. 256 MiB BAR1 Quadro GV100) for `nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko`.
 /// Returns `0` with `(*out_bar1_phys, *out_cookie)` on success, `-95` (`-EOPNOTSUPP`) when dynamic
 /// BAR1 is not active on `gpu_id`, `-19` (`-ENODEV`) if the runtime/PM window is not live, or
-/// `-12`/`-22` on allocation/range failure.
+/// `-12`/`-22` on allocation/range failure. Also returns `-22` (`EINVAL`) without mapping when
+/// the requested range hits the GA10x P2P mailbox slice on a mailbox-reserved GPU: the
+/// framebuffer caller reaches this fallback only after the earlier queries returned no
+/// address / `-ERANGE`, and the dynamic mapper would otherwise install BAR1 PTEs over the
+/// mailbox slice.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
@@ -8216,6 +8433,22 @@ pub(crate) unsafe fn modeset_bar1_map(
         };
         if !bar1_dynamic_active(gpu_id) {
             return -95; // -EOPNOTSUPP
+        }
+        // The mailbox exclusion must hold on this fallback too: the
+        // framebuffer caller reaches here only after query_modeset_rm_mem
+        // returned no BAR1 address and modeset_vram_bar1_info returned
+        // -ERANGE, and the dynamic mapper installs BAR1 PTEs for the
+        // requested VRAM range without consulting the reservation — without
+        // this check the slice is mappable as framebuffer memory on
+        // mailbox-reserved GPUs whenever dynamic BAR1 is active.
+        if crate::gsp_route::ga10x_p2p_gpu(gpu_id)
+            && nv_rs_core::gpu::ga10x_gsp::p2p_segment_hits_mailbox(
+                crate::ga10x::bar1_mapped_end(gpu_id),
+                vram_offset,
+                size,
+            )
+        {
+            return EINVAL;
         }
         if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) {
             return -19; // -ENODEV

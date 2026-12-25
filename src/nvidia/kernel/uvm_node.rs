@@ -5697,6 +5697,18 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
     }
 }
 
+/// True when the file closed under `closed_id` still has an active kept
+/// tree. `close_owner`'s removal-pending covers only the Pending* holds,
+/// but a tree that ends the close as `TreeHold::Kept` survives with its
+/// peer PTEs intact — the GPU may still walk it — so the closing file's
+/// P2P holds must be preserved for it exactly as for a pending tree.
+#[cfg(not(nv_rs_edu_guest))]
+fn closed_file_retains_trees(trees: &[SysmemPageTree], closed_id: u16) -> bool {
+    trees
+        .iter()
+        .any(|t| t.active && t.owner == KEPT_OWNER && t.closed_owner == closed_id)
+}
+
 /// [`nv_rs_uvm_file_release`] under [`with_rmapi_lock`].
 unsafe fn release_file(file: *mut UvmFile) {
     unsafe {
@@ -5735,14 +5747,17 @@ unsafe fn release_file(file: *mut UvmFile) {
         // F3: drop this file's GA10x P2P holds now that its peer mappings
         // are gone; a pair whose last UVM owner this was gets its UVM
         // reference released (and the deferred mailbox teardown runs).
-        // Follow-up: when a tree was kept for deferred retirement
-        // (`pending`), its peer PTEs were NOT torn down — the channel
-        // stop or UNSET that would clear them is unconfirmed — so the
-        // holds move to KEPT_OWNER instead, and the deferred drain
-        // releases them once the last kept tree retires.
+        // Follow-up: when a tree survives the close — either kept for
+        // deferred retirement (`pending`: the channel stop or UNSET
+        // that would clear its peer PTEs is unconfirmed) or ending the
+        // close as `TreeHold::Kept` with its PTEs still walkable
+        // (`closed_file_retains_trees`) — the holds move to KEPT_OWNER
+        // stamped with this file's `closed_id` instead, and the
+        // deferred drain releases them per retirement identity once
+        // the file's kept trees retire.
         #[cfg(not(nv_rs_edu_guest))]
-        if pending {
-            rmapi_node::ga10x_p2p_transfer_uvm_owner(owner, KEPT_OWNER);
+        if pending || closed_file_retains_trees(trees.as_slice(), closed_id) {
+            rmapi_node::ga10x_p2p_transfer_uvm_owner(owner, KEPT_OWNER, closed_id);
         } else {
             rmapi_node::ga10x_p2p_release_uvm_owner(owner);
         }
@@ -5790,12 +5805,38 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
                 drain_deferred_tlb_and_frees(true);
             }
             #[cfg(not(nv_rs_edu_guest))]
-            if !trees.iter().any(|t| t.active && t.owner == KEPT_OWNER) {
-                // The last tree kept by a closed file has retired: drop
-                // the GA10x P2P holds release_file transferred to
-                // KEPT_OWNER, so the pair's UVM reference (and the
-                // deferred mailbox teardown) follows the final drain.
-                rmapi_node::ga10x_p2p_release_uvm_owner(KEPT_OWNER);
+            {
+                // Per-retirement-identity drain of the GA10x P2P holds
+                // release_file transferred to KEPT_OWNER: holds stamped
+                // with a closed file's identity drop once no active
+                // kept tree carries that identity any more, instead of
+                // waiting for every kept tree to retire; when no kept
+                // tree remains at all, every remaining transferred
+                // hold drops. On allocation failure the release is
+                // skipped this pass (the safe direction: holds are
+                // kept, never dropped early).
+                let mut live = KernelVec::new();
+                let mut any_kept = false;
+                let mut oom = false;
+                for t in trees.iter() {
+                    if t.active && t.owner == KEPT_OWNER {
+                        any_kept = true;
+                        if t.closed_owner != 0 && !live.as_slice().contains(&t.closed_owner) {
+                            if live.push(t.closed_owner).is_none() {
+                                oom = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !oom {
+                    rmapi_node::ga10x_p2p_drain_transferred_holds(
+                        KEPT_OWNER,
+                        live.as_slice(),
+                        any_kept,
+                    );
+                }
+                live.clear_and_free();
             }
             removal_pending || pending_unset || flush_retry
         })
@@ -7837,6 +7878,40 @@ mod tests {
         assert_eq!(tree.ensure_ready(), Ok(()));
 
         tree.destroy(&mut pools);
+        pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn closed_file_retains_trees_detects_kept_tree() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.hold = TreeHold::Unstopped;
+        tree.token = (0xc1d0_0001u64 << 32) | 0x5c00_0038u64;
+        // An Unstopped tree becomes Kept at close: removal_pending()
+        // is false, yet the tree survives with its peer PTEs walkable.
+        assert!(!tree.close_owner(&mut pools, |_, _| Ok(())));
+        assert_eq!(tree.hold, TreeHold::Kept);
+        assert!(!tree.removal_pending());
+        // Stamp the closed-file identity the way release_file does.
+        let closed_id = 4242u16;
+        tree.closed_owner = closed_id;
+        assert!(closed_file_retains_trees(
+            core::slice::from_ref(&tree),
+            closed_id
+        ));
+        // A different closed file's identity does not retain it.
+        assert!(!closed_file_retains_trees(
+            core::slice::from_ref(&tree),
+            closed_id + 1
+        ));
+        // A tree destroyed at close retains nothing.
+        tree.destroy(&mut pools);
+        assert!(!closed_file_retains_trees(
+            core::slice::from_ref(&tree),
+            closed_id
+        ));
         pools.pools.clear_and_free();
     }
 
