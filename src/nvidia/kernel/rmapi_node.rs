@@ -1620,19 +1620,6 @@ fn ga10x_p2p_reclaim_empty(gpu: u32) {
     }
 }
 
-/// Q156: allocates (or refcounts) the GA10x pair (`local`, `remote`) and programs
-/// its mailbox through GSP-RM (`gsp_route::ga10x_setup_p2p_mailbox`), returning
-/// `(peer_local, peer_remote)`. Mirrors `LiveEnginePool::setup_p2p_mailbox`'s
-/// contract: an already-programmed pair is refcounted and returned as-is; a fresh
-/// pair takes the first free slot on each GPU with refcount 1. The slots are
-/// committed to the table only AFTER the hardware setup succeeds — a failed
-/// control leaves no pair state behind, and `None` is returned. Exception:
-/// a setup whose rollback itself fails (`FailedPending`) leaves both slots
-/// behind as zero-reference teardown-pending, so a later setup/release can
-/// retry the teardown instead of programming over a live mailbox. The head
-/// of every setup also sweeps both GPUs' teardown-pending slots (see
-/// `ga10x_p2p_retry_pending_teardowns`), so a stranded slot's recovery
-/// owner is the next setup that touches either of its GPUs.
 /// Retries every teardown-pending slot on `gpu`, freeing the slots whose
 /// teardown now confirms. Called at the head of `ga10x_p2p_setup` for
 /// both GPUs: a pending slot's recovery owner is the next setup that
@@ -1662,6 +1649,19 @@ fn ga10x_p2p_retry_pending_teardowns(gpu: u32) {
     }
 }
 
+/// Q156: allocates (or refcounts) the GA10x pair (`local`, `remote`) and programs
+/// its mailbox through GSP-RM (`gsp_route::ga10x_setup_p2p_mailbox`), returning
+/// `(peer_local, peer_remote)`. Mirrors `LiveEnginePool::setup_p2p_mailbox`'s
+/// contract: an already-programmed pair is refcounted and returned as-is; a fresh
+/// pair takes the first free slot on each GPU with refcount 1. The slots are
+/// committed to the table only AFTER the hardware setup succeeds — a failed
+/// control leaves no pair state behind, and `None` is returned. Exception:
+/// a setup whose rollback itself fails (`FailedPending`) leaves both slots
+/// behind as zero-reference teardown-pending, so a later setup/release can
+/// retry the teardown instead of programming over a live mailbox. The head
+/// of every setup also sweeps both GPUs' teardown-pending slots (see
+/// `ga10x_p2p_retry_pending_teardowns`), so a stranded slot's recovery
+/// owner is the next setup that touches either of its GPUs.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)> {
     unsafe {
