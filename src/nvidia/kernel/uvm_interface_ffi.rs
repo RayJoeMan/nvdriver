@@ -4536,6 +4536,33 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
                         0
                     };
                     let ok = crate::rmapi_node::pcie_p2p_allowed(g_a, g_b);
+                    // Step 11 (round-11 Item 3): this callback holds
+                    // only the bridge lock (`nv_rs_rm_api_lock`), while
+                    // PM cleanup (`nv_rs_gpu_pm_suspend_cleanup`) holds
+                    // only the node mutex when `ga10x::end` unpublishes
+                    // and frees the `Ga10xGpu`. The peer-id lookup's
+                    // session-token check (Steps 9/10) dereferences the
+                    // published `Ga10xGpu` through `ga10x::get`, so
+                    // without the node mutex it could read the object
+                    // while PM cleanup frees it. Serialize the lookup
+                    // with the node mutex in the documented order (API
+                    // lock -> node mutex). Bridge entry points never
+                    // BLOCK on the node mutex (the lock-order gate's
+                    // `test_d_no_blocking_locks`), so the established
+                    // try-guard shape is used: while PM cleanup holds
+                    // the mutex the lookup cannot run at all — the
+                    // entry point answers `BUSY_RETRY` and stock UVM
+                    // retries, exactly as the setup entry points do —
+                    // and while the guard is held PM cleanup cannot
+                    // free the object mid-lookup. The lookup's other
+                    // callers (the setup and mapping paths) already run
+                    // under the node mutex and are not routed through
+                    // here, so nothing double-locks: this entry point
+                    // is `p2p_peer_ids`' only caller.
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let Some(_node) = NodeTryGuard::acquire() else {
+                        return nv_rs_core::uvm::status::BUSY_RETRY.0;
+                    };
                     match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
                         Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl, ok),
                         None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl, ok),
@@ -5061,4 +5088,53 @@ mod gsp_root_recovery_tests {
             [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x1f, 0x1f, 0x1f]
         );
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn p2p_caps_lookup_takes_node_mutex_around_peer_id_lookup() {
+    // Step 11 (round-11 Item 3): `nv_rs_uvm_iface_get_p2p_caps` is
+    // `p2p_peer_ids`' only caller and previously ran it under the
+    // bridge lock alone; the fix serializes the lookup with the
+    // node mutex via `NodeTryGuard` (bridge entry points never
+    // block on that mutex). Stated plainly: the host harness cannot
+    // observe the serialization itself — the trylock shim always
+    // succeeds and is not counted — so this test pins the
+    // observable contract around it: the entry point still answers
+    // `OK` with invalid peer ids for two registered devices with
+    // distinct hardware gpu ids (the lookup ran and found no
+    // programmed pair), and it takes NO blocking node lock along
+    // the way (the per-thread blocking-acquisition count
+    // `rmapi_node::test_node_locks` is unchanged — the property the
+    // lock-order gate's `test_d_no_blocking_locks` also enforces
+    // statically). The serialization itself is pinned by that gate
+    // plus the try-guard's mutex exclusion, not by this test.
+    unsafe { *test_iface_registry() = new_iface_registry() };
+    let reg = unsafe { test_iface_registry() };
+    let mut desc_a = UvmGpuDescriptor::tesla_v100([0xA1; 16], 0x1db1 << 16, 16 << 30);
+    desc_a.gpu_id = 77;
+    let mut desc_b = UvmGpuDescriptor::tesla_v100([0xB2; 16], 0x1db1 << 16, 16 << 30);
+    desc_b.gpu_id = 88;
+    reg.add_probed_gpu(desc_a).unwrap();
+    reg.add_probed_gpu(desc_b).unwrap();
+    let (session, _) = reg.session_create().unwrap();
+    let dev_a = reg.device_create(session, &[0xA1; 16]).unwrap();
+    let dev_b = reg.device_create(session, &[0xB2; 16]).unwrap();
+    let locks_before = crate::rmapi_node::test_node_locks();
+    let mut caps = UvmGpuP2PCapsParams {
+        peer_ids: [0; 2],
+        egm_peer_ids: [0; 2],
+        p2p_link: 0,
+        optimal_nvlink_write_ces: [0; 2],
+        total_link_line_rate_mbps: 0,
+        bar1_dma_address: [0; 2],
+        bar1_dma_size: [0; 2],
+    };
+    assert_eq!(
+        unsafe { nv_rs_uvm_iface_get_p2p_caps(dev_a, dev_b, &mut caps) },
+        NvStatus::OK.0
+    );
+    assert_eq!(crate::rmapi_node::test_node_locks(), locks_before);
+    assert_eq!(caps.peer_ids, [INVALID_PEER_ID, INVALID_PEER_ID]);
+    unsafe { *test_iface_registry() = new_iface_registry() };
 }

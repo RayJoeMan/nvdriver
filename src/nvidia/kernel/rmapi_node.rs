@@ -1175,6 +1175,25 @@ pub(crate) unsafe fn ensure_p2p_peer_id(
                 // zero, so this runs the deferred hardware teardown
                 // (or marks the pair teardown-pending if it fails).
                 ga10x_p2p_release_uvm(local_gpu, remote_gpu);
+                // Step 11 (round-11 Item 1): setup SUCCEEDED here, so
+                // the Step 10 record-time scheduling in
+                // `ga10x_p2p_setup`'s `FailedPending` arm never ran for
+                // this pair, and no owner row exists to release later
+                // (the hold was never recorded). If the unwind's
+                // teardown could not confirm cleanup, the pair is
+                // retryable teardown-pending residue with no future
+                // release to schedule its recovery — hand it to the
+                // deferred worker from this unwind too, the same
+                // predicate and cfg shape the `FailedPending` arm
+                // uses.
+                let residue_retryable =
+                    ga10x_p2p_pair_teardown_retryable(local_gpu, remote_gpu);
+                #[cfg(not(feature = "host"))]
+                if residue_retryable {
+                    crate::uvm_interface_ffi::queue_backing_reclaim();
+                }
+                #[cfg(feature = "host")]
+                let _ = residue_retryable;
                 return None;
             }
             return Some(pair.0);
@@ -1663,7 +1682,7 @@ mod uvm_hold_tests {
         ga10x_p2p_drain_transferred_holds, ga10x_p2p_entry, ga10x_p2p_entry_or_new,
         ga10x_p2p_note_teardown_retry_failure, ga10x_p2p_pair_pending_quarantined,
         ga10x_p2p_pair_teardown_retryable, ga10x_p2p_peer_id_for, ga10x_p2p_release,
-        ga10x_p2p_release_uvm_owner,
+        ga10x_p2p_release_uvm, ga10x_p2p_release_uvm_owner,
         ga10x_p2p_retirement_in_use, ga10x_p2p_retry_pending_teardowns,
         ga10x_p2p_retry_pending_teardowns_all, ga10x_p2p_teardown_if_unreferenced,
         ga10x_p2p_transfer_uvm_owner, ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold,
@@ -2441,6 +2460,66 @@ mod uvm_hold_tests {
             e.slots[0].teardown_quarantined = true;
         }
         assert!(ga10x_p2p_pair_pending_quarantined(77, 88));
+        assert!(!ga10x_p2p_pair_teardown_retryable(77, 88));
+        for gpu in [77u32, 88] {
+            let e = ga10x_p2p_entry(gpu).unwrap();
+            e.slots = [Ga10xP2pSlot::EMPTY; 8];
+            e.gpu_id = 0;
+        }
+    }
+
+    #[test]
+    fn release_uvm_residue_is_retryable_for_unwind_scheduling() {
+        let _lock = super::lock_test_engine_pool();
+        // Step 11 (round-11 Item 1): the scheduling calls the
+        // `ensure_p2p_peer_id` hold-table-full unwind and
+        // `teardown_p2p_mailbox_pair` gained are
+        // `#[cfg(not(feature = "host"))]`, so the host harness cannot
+        // observe the worker being queued — this test pins the
+        // DECISION both sites consult, on a fixture shaped exactly
+        // like the pair the unwind produces (setup transferred its
+        // single reference to UVM: object refcount 0, UVM refcount 1,
+        // no programming identity recorded on this fixture so the
+        // teardown attempt itself runs and fails — no live GPU backs
+        // these ids in the harness). Stated plainly: the predicate
+        // and `ga10x_p2p_release_uvm` both pre-date this step, so
+        // this test cannot fail against the pre-fix code; it pins
+        // that the unwind's release leaves exactly the retryable
+        // residue the new scheduling branches on, and that a
+        // quarantined pair is NOT retryable (the worker must not
+        // reschedule for it forever).
+        for (gpu, peer) in [(77u32, 88u32), (88, 77)] {
+            let e = ga10x_p2p_entry_or_new(gpu).unwrap();
+            e.slots[0] = Ga10xP2pSlot {
+                remote_gpu_id: peer,
+                remote_peer_id: 0,
+                refcount: 0,
+                uvm_refcount: 1,
+                teardown_pending: false,
+                teardown_quarantined: false,
+                teardown_reschedules: 0,
+                teardown_owner_session: 0,
+                teardown_peer_session: 0,
+                program_owner_session: 0,
+                program_peer_session: 0,
+            };
+        }
+        assert!(!ga10x_p2p_pair_teardown_retryable(77, 88));
+        unsafe { ga10x_p2p_release_uvm(77, 88) };
+        // The unwind's teardown could not confirm cleanup (no live
+        // GPU in the harness): both slots are teardown-pending and
+        // the scheduling predicate the unwind consults fires.
+        for gpu in [77u32, 88] {
+            let e = ga10x_p2p_entry(gpu).unwrap();
+            assert!(e.slots[0].teardown_pending);
+            assert!(!e.slots[0].teardown_quarantined);
+        }
+        assert!(ga10x_p2p_pair_teardown_retryable(77, 88));
+        // Quarantined residue is no longer retryable.
+        for gpu in [77u32, 88] {
+            let e = ga10x_p2p_entry(gpu).unwrap();
+            e.slots[0].teardown_quarantined = true;
+        }
         assert!(!ga10x_p2p_pair_teardown_retryable(77, 88));
         for gpu in [77u32, 88] {
             let e = ga10x_p2p_entry(gpu).unwrap();
@@ -3310,6 +3389,25 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
         // (previously this path never reached the GA10x table at all, so a
         // UVM-held pair could only be freed by the P2P-object path).
         ga10x_p2p_release_uvm(gpu_a, gpu_b);
+        // Step 11 (round-11 Item 1, per-caller audit of
+        // `ga10x_p2p_release_uvm`): this wholesale UVM teardown is the
+        // pair's last release — its interface callers (session destroy,
+        // P2P-object destroy, P2P-object create error path) schedule no
+        // recovery pass of their own, so a teardown that could not
+        // confirm cleanup would strand retryable residue here too.
+        // Schedule the deferred worker from the release's own outcome,
+        // the same predicate and cfg shape as the other release sites.
+        // (The remaining direct caller, `ga10x_p2p_release_holds`,
+        // already returns the pair's retryable outcome to callers that
+        // schedule from it, and the `ensure_p2p_peer_id` unwind
+        // schedules at its own site above.)
+        let residue_retryable = ga10x_p2p_pair_teardown_retryable(gpu_a, gpu_b);
+        #[cfg(not(feature = "host"))]
+        if residue_retryable {
+            crate::uvm_interface_ffi::queue_backing_reclaim();
+        }
+        #[cfg(feature = "host")]
+        let _ = residue_retryable;
     }
 }
 
