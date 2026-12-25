@@ -1138,7 +1138,16 @@ pub(crate) unsafe fn ensure_p2p_peer_id(
                                 slot.uvm_refcount = 1;
                             }
                             // Reuse after a deferred teardown revives the pair.
-                            slot.teardown_pending = false;
+                            // Step 7: a quarantined slot is terminal — it is
+                            // never revived (its refcounts are zero by
+                            // construction, so this find cannot select it;
+                            // the guard keeps that invariant explicit).
+                            if !slot.teardown_quarantined {
+                                slot.teardown_pending = false;
+                                slot.teardown_reschedules = 0;
+                                slot.teardown_owner_session = 0;
+                                slot.teardown_peer_session = 0;
+                            }
                         }
                     }
                 }
@@ -1199,6 +1208,30 @@ struct Ga10xP2pSlot {
     /// handed out again, and the teardown is retried on the next
     /// release/setup/teardown call for the pair.
     teardown_pending: bool,
+    /// Step 7: terminal state for a pending teardown that can no longer
+    /// be retried — an endpoint's session is gone or changed (the pair's
+    /// cleanup could only be issued against a successor endpoint), or
+    /// the cross-pass reschedule budget ran out. A quarantined slot
+    /// stays `teardown_pending` (the mailbox may still be programmed:
+    /// the slot is never handed out and never programmed over), but the
+    /// deferred drain and the file-release path treat it as NOT
+    /// retryable and stop rescheduling for it; the residue dies with
+    /// the module load (the Step 4 accepted class for stranded slots).
+    teardown_quarantined: bool,
+    /// Step 7: failed deferred-retry passes against this slot,
+    /// persisted across worker passes (unlike
+    /// `GA10X_P2P_TEARDOWN_MAX_ATTEMPTS`, which bounds one attempt
+    /// sequence). Reset only when the slot is freed or revived.
+    teardown_reschedules: u32,
+    /// Step 7: `gsp_route::ga10x_p2p_session_token` of THIS slot's GPU
+    /// captured when the teardown was marked pending (0: no live
+    /// session could be captured). The sweep compares both tokens
+    /// before issuing the pair's cleanup; a mismatch quarantines the
+    /// pair instead of acting on a successor endpoint.
+    teardown_owner_session: u64,
+    /// Step 7: session token of the slot's PEER GPU, captured with
+    /// `teardown_owner_session`.
+    teardown_peer_session: u64,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1209,6 +1242,10 @@ impl Ga10xP2pSlot {
         refcount: 0,
         uvm_refcount: 0,
         teardown_pending: false,
+        teardown_quarantined: false,
+        teardown_reschedules: 0,
+        teardown_owner_session: 0,
+        teardown_peer_session: 0,
     };
 }
 
@@ -1260,6 +1297,139 @@ fn ga10x_p2p_entry_or_new(gpu: u32) -> Option<&'static mut Ga10xP2pGpu> {
         }
     };
     Some(&mut t[idx])
+}
+
+/// Step 7: bound on deferred teardown retries, counted ACROSS worker
+/// passes in the slot's persisted `teardown_reschedules` (each pass
+/// already spends up to `GA10X_P2P_TEARDOWN_MAX_ATTEMPTS` control
+/// attempts). A pair whose teardown still fails after this many
+/// reschedules is quarantined: the drain stops taking the RMAPI node
+/// and UVM locks for it on every pass, and its slot stays occupied
+/// (never handed out, never programmed over) until module unload.
+#[cfg(not(nv_rs_edu_guest))]
+const GA10X_P2P_TEARDOWN_MAX_RESCHEDULES: u32 = 8;
+
+/// Step 7: the session token of `gpu` as a plain value (0 when the
+/// endpoint has no live P2P session — the value a pending slot captures
+/// for an endpoint that is already gone, which then quarantines on the
+/// first sweep instead of retrying).
+#[cfg(not(nv_rs_edu_guest))]
+fn p2p_session_token(gpu: u32) -> u64 {
+    crate::gsp_route::ga10x_p2p_session_token(gpu).unwrap_or(0)
+}
+
+/// Step 7: a pending slot is retryable only while it is not
+/// quarantined. This predicate is the drain's retry decision: both
+/// `ga10x_p2p_retry_pending_teardowns_all`'s return value (folded into
+/// `drain_retry_needed` and the release_file scheduling) and the sweep
+/// itself consult it, so a quarantined slot never reschedules the
+/// deferred worker.
+#[cfg(not(nv_rs_edu_guest))]
+fn teardown_retryable(slot: &Ga10xP2pSlot) -> bool {
+    slot.teardown_pending && !slot.teardown_quarantined && slot.remote_gpu_id != 0
+}
+
+/// Step 7: true only when both endpoints still publish the exact
+/// sessions the pending teardown was captured under. A captured token
+/// of 0 (no session could be captured when the teardown was marked)
+/// never matches: there is no evidence the cleanup would reach the
+/// endpoint that programmed the mailbox.
+#[cfg(not(nv_rs_edu_guest))]
+fn teardown_session_matches(
+    slot: &Ga10xP2pSlot,
+    cur_owner: Option<u64>,
+    cur_peer: Option<u64>,
+) -> bool {
+    slot.teardown_owner_session != 0
+        && slot.teardown_peer_session != 0
+        && cur_owner == Some(slot.teardown_owner_session)
+        && cur_peer == Some(slot.teardown_peer_session)
+}
+
+/// Step 7: a pending teardown must quarantine when either endpoint's
+/// session is gone or has been replaced (its cleanup could only be
+/// issued against a successor endpoint, which never programmed this
+/// mailbox), or when its cross-pass reschedule budget is exhausted.
+#[cfg(not(nv_rs_edu_guest))]
+fn teardown_should_quarantine(
+    slot: &Ga10xP2pSlot,
+    cur_owner: Option<u64>,
+    cur_peer: Option<u64>,
+) -> bool {
+    !teardown_session_matches(slot, cur_owner, cur_peer)
+        || slot.teardown_reschedules >= GA10X_P2P_TEARDOWN_MAX_RESCHEDULES
+}
+
+/// Step 7: marks both slots of the pair (`local`, `pa`) / (`remote`,
+/// `pb`) teardown-pending, capturing each endpoint's current session
+/// token from that slot's own perspective, so a later sweep can tell
+/// the original endpoints from any successor published at the same GPU
+/// id. The reschedule count is left as-is: a slot re-marked by a later
+/// failed release keeps the budget it already spent.
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_mark_teardown_pending(local: u32, pa: u8, remote: u32, pb: u8) {
+    let (tok_local, tok_remote) = (p2p_session_token(local), p2p_session_token(remote));
+    if let Some(e) = ga10x_p2p_entry(local) {
+        if e.slots[pa as usize].remote_gpu_id == remote {
+            let s = &mut e.slots[pa as usize];
+            s.teardown_pending = true;
+            s.teardown_owner_session = tok_local;
+            s.teardown_peer_session = tok_remote;
+        }
+    }
+    if let Some(e) = ga10x_p2p_entry(remote) {
+        if e.slots[pb as usize].remote_gpu_id == local {
+            let s = &mut e.slots[pb as usize];
+            s.teardown_pending = true;
+            s.teardown_owner_session = tok_remote;
+            s.teardown_peer_session = tok_local;
+        }
+    }
+}
+
+/// Step 7: moves both slots of the pair to the terminal quarantined
+/// state. The slots stay `teardown_pending` and occupied — the mailbox
+/// may still be programmed, so nothing may hand the peer_id out or
+/// program over it — but no path retries the teardown again.
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_quarantine_pair(local: u32, pa: u8, remote: u32, pb: u8) {
+    if let Some(e) = ga10x_p2p_entry(local) {
+        if e.slots[pa as usize].remote_gpu_id == remote {
+            e.slots[pa as usize].teardown_quarantined = true;
+        }
+    }
+    if let Some(e) = ga10x_p2p_entry(remote) {
+        if e.slots[pb as usize].remote_gpu_id == local {
+            e.slots[pb as usize].teardown_quarantined = true;
+        }
+    }
+}
+
+/// Step 7: charges one failed deferred retry against BOTH slots of
+/// the pair (the teardown is a pair operation; either slot reaching
+/// the budget quarantines the pair). The count persists in the slots,
+/// so it accumulates across worker passes instead of resetting per
+/// attempt sequence.
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_note_teardown_retry_failure(local: u32, pa: u8, remote: u32, pb: u8) {
+    let mut exhausted = false;
+    if let Some(e) = ga10x_p2p_entry(local) {
+        if e.slots[pa as usize].remote_gpu_id == remote {
+            let s = &mut e.slots[pa as usize];
+            s.teardown_reschedules = s.teardown_reschedules.saturating_add(1);
+            exhausted |= s.teardown_reschedules >= GA10X_P2P_TEARDOWN_MAX_RESCHEDULES;
+        }
+    }
+    if let Some(e) = ga10x_p2p_entry(remote) {
+        if e.slots[pb as usize].remote_gpu_id == local {
+            let s = &mut e.slots[pb as usize];
+            s.teardown_reschedules = s.teardown_reschedules.saturating_add(1);
+            exhausted |= s.teardown_reschedules >= GA10X_P2P_TEARDOWN_MAX_RESCHEDULES;
+        }
+    }
+    if exhausted {
+        ga10x_p2p_quarantine_pair(local, pa, remote, pb);
+    }
 }
 
 /// JoshyDo PR #1367 item 3 (F3): one UVM owner's hold on a GA10x pair,
@@ -1421,11 +1591,13 @@ fn retirement_in_use_in(holds: &[Ga10xUvmHold], kept_owner: usize, retirement: u
 mod uvm_hold_tests {
     use super::{
         ga10x_p2p_drain_transferred_holds, ga10x_p2p_entry, ga10x_p2p_entry_or_new,
-        ga10x_p2p_release_uvm_owner, ga10x_p2p_retirement_in_use,
-        ga10x_p2p_retry_pending_teardowns, ga10x_p2p_retry_pending_teardowns_all,
-        ga10x_p2p_transfer_uvm_owner,
+        ga10x_p2p_note_teardown_retry_failure, ga10x_p2p_release_uvm_owner,
+        ga10x_p2p_retirement_in_use, ga10x_p2p_retry_pending_teardowns,
+        ga10x_p2p_retry_pending_teardowns_all, ga10x_p2p_transfer_uvm_owner,
         ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold, ga10x_p2p_uvm_holds,
-        ga10x_p2p_uvm_pair_held, retirement_in_use_in, Ga10xP2pSlot, Ga10xUvmHold,
+        ga10x_p2p_uvm_pair_held, retirement_in_use_in, teardown_retryable,
+        teardown_session_matches, teardown_should_quarantine, Ga10xP2pSlot, Ga10xUvmHold,
+        GA10X_P2P_TEARDOWN_MAX_RESCHEDULES,
     };
 
     /// The full-table path of the F3 hold acquisition: once all 128
@@ -1620,6 +1792,10 @@ mod uvm_hold_tests {
         let _lock = super::lock_test_engine_pool();
         // GPU 77 is not live in the host harness, so the mailbox
         // teardown cleanly returns false: the slot must stay pending.
+        // Step 7: with no live session on either endpoint the sweep
+        // cannot prove the cleanup would reach the endpoint that
+        // programmed the mailbox, so it quarantines the slot — kept
+        // and occupied, never freed on an unconfirmed teardown.
         let e = ga10x_p2p_entry_or_new(77).unwrap();
         e.slots[0] = Ga10xP2pSlot {
             remote_gpu_id: 88,
@@ -1627,23 +1803,33 @@ mod uvm_hold_tests {
             refcount: 0,
             uvm_refcount: 0,
             teardown_pending: true,
+            teardown_quarantined: false,
+            teardown_reschedules: 0,
+            teardown_owner_session: 0,
+            teardown_peer_session: 0,
         };
         ga10x_p2p_retry_pending_teardowns(77);
         let e = ga10x_p2p_entry(77).unwrap();
         assert_eq!(e.slots[0].remote_gpu_id, 88);
         assert!(e.slots[0].teardown_pending);
+        assert!(e.slots[0].teardown_quarantined);
+        assert!(!teardown_retryable(&e.slots[0]));
         e.slots = [Ga10xP2pSlot::EMPTY; 8];
         e.gpu_id = 0;
     }
 
     #[test]
-    fn p2p_retry_pending_teardowns_all_reports_still_pending() {
+    fn p2p_retry_pending_teardowns_all_quarantines_dead_endpoint() {
         let _lock = super::lock_test_engine_pool();
-        // GPU 77 is not live in the host harness, so its pending slot's
-        // teardown keeps failing: the all-GPU sweep the deferred drain
-        // and the file-release path now call must report the slot as
-        // still pending (the drain folds that into its retry return),
-        // and must report no pending work once the slot is gone.
+        // Step 7 flips the Step 6 expectation for this fixture: GPU 77
+        // is not live in the host harness, so no session token exists
+        // for either endpoint and the pending slot's teardown can
+        // never be confirmed against the endpoint that programmed it.
+        // The sweep must quarantine the slot and STOP reporting it as
+        // retryable-pending — pre-fix the sweep reported it pending
+        // forever, so the deferred worker rescheduled on every pass
+        // (this assertion is the pre-fix failure: `_all` returned
+        // `true` here before the fix).
         let e = ga10x_p2p_entry_or_new(77).unwrap();
         e.slots[0] = Ga10xP2pSlot {
             remote_gpu_id: 88,
@@ -1651,13 +1837,132 @@ mod uvm_hold_tests {
             refcount: 0,
             uvm_refcount: 0,
             teardown_pending: true,
+            teardown_quarantined: false,
+            teardown_reschedules: 0,
+            teardown_owner_session: 0,
+            teardown_peer_session: 0,
         };
-        assert!(ga10x_p2p_retry_pending_teardowns_all());
+        assert!(!ga10x_p2p_retry_pending_teardowns_all());
         let e = ga10x_p2p_entry(77).unwrap();
         assert!(e.slots[0].teardown_pending);
+        assert!(e.slots[0].teardown_quarantined);
         e.slots = [Ga10xP2pSlot::EMPTY; 8];
         e.gpu_id = 0;
         assert!(!ga10x_p2p_retry_pending_teardowns_all());
+    }
+
+    #[test]
+    fn teardown_session_match_requires_both_endpoints_unchanged() {
+        // New-surface helpers (Step 7): no pre-fix code exists for
+        // these assertions to fail against.
+        let slot = Ga10xP2pSlot {
+            remote_gpu_id: 88,
+            remote_peer_id: 0,
+            refcount: 0,
+            uvm_refcount: 0,
+            teardown_pending: true,
+            teardown_quarantined: false,
+            teardown_reschedules: 0,
+            teardown_owner_session: 0x1111,
+            teardown_peer_session: 0x2222,
+        };
+        // Both endpoints still publish the captured sessions: retry.
+        assert!(teardown_session_matches(&slot, Some(0x1111), Some(0x2222)));
+        assert!(!teardown_should_quarantine(
+            &slot,
+            Some(0x1111),
+            Some(0x2222)
+        ));
+        // Either endpoint gone (no token): quarantine, never retry.
+        assert!(!teardown_session_matches(&slot, None, Some(0x2222)));
+        assert!(teardown_should_quarantine(&slot, None, Some(0x2222)));
+        assert!(teardown_should_quarantine(&slot, Some(0x1111), None));
+        // Either endpoint replaced by a successor session at the same
+        // GPU id (different token): quarantine — the cleanup must not
+        // be issued against the successor.
+        assert!(teardown_should_quarantine(
+            &slot,
+            Some(0x9999),
+            Some(0x2222)
+        ));
+        assert!(teardown_should_quarantine(
+            &slot,
+            Some(0x1111),
+            Some(0x9999)
+        ));
+        // A slot captured with no session (0) never matches.
+        let uncaptured = Ga10xP2pSlot {
+            teardown_owner_session: 0,
+            teardown_peer_session: 0,
+            ..slot
+        };
+        assert!(!teardown_session_matches(
+            &uncaptured,
+            Some(0x1111),
+            Some(0x2222)
+        ));
+        // Budget exhausted with sessions intact: quarantine.
+        let spent = Ga10xP2pSlot {
+            teardown_reschedules: GA10X_P2P_TEARDOWN_MAX_RESCHEDULES,
+            ..slot
+        };
+        assert!(teardown_should_quarantine(
+            &spent,
+            Some(0x1111),
+            Some(0x2222)
+        ));
+        // One reschedule left with sessions intact: still retryable.
+        let one_left = Ga10xP2pSlot {
+            teardown_reschedules: GA10X_P2P_TEARDOWN_MAX_RESCHEDULES - 1,
+            ..slot
+        };
+        assert!(!teardown_should_quarantine(
+            &one_left,
+            Some(0x1111),
+            Some(0x2222)
+        ));
+        assert!(teardown_retryable(&one_left));
+    }
+
+    #[test]
+    fn teardown_reschedule_budget_persists_across_passes_and_quarantines() {
+        let _lock = super::lock_test_engine_pool();
+        // New-surface helper (Step 7): the cross-pass counter and the
+        // pair quarantine did not exist pre-fix.
+        for (gpu, peer) in [(77u32, 88u32), (88, 77)] {
+            let e = ga10x_p2p_entry_or_new(gpu).unwrap();
+            e.slots[0] = Ga10xP2pSlot {
+                remote_gpu_id: peer,
+                remote_peer_id: 0,
+                refcount: 0,
+                uvm_refcount: 0,
+                teardown_pending: true,
+                teardown_quarantined: false,
+                teardown_reschedules: 0,
+                teardown_owner_session: 0x1111,
+                teardown_peer_session: 0x2222,
+            };
+        }
+        // Each failed pass charges BOTH slots; below the budget the
+        // pair stays retryable...
+        for _ in 0..GA10X_P2P_TEARDOWN_MAX_RESCHEDULES - 1 {
+            ga10x_p2p_note_teardown_retry_failure(77, 0, 88, 0);
+        }
+        let e = ga10x_p2p_entry(77).unwrap();
+        assert_eq!(
+            e.slots[0].teardown_reschedules,
+            GA10X_P2P_TEARDOWN_MAX_RESCHEDULES - 1
+        );
+        assert!(teardown_retryable(&e.slots[0]));
+        // ...and the pass that reaches the budget quarantines both.
+        ga10x_p2p_note_teardown_retry_failure(77, 0, 88, 0);
+        for gpu in [77u32, 88] {
+            let e = ga10x_p2p_entry(gpu).unwrap();
+            assert!(e.slots[0].teardown_quarantined);
+            assert!(!teardown_retryable(&e.slots[0]));
+            e.slots = [Ga10xP2pSlot::EMPTY; 8];
+            e.gpu_id = 0;
+        }
     }
 }
 
@@ -1699,7 +2004,10 @@ fn ga10x_p2p_reclaim_empty(gpu: u32) {
 /// `pub(crate)` sweep over every GPU in the peer table: retries each
 /// entry's teardown-pending slots (see
 /// `ga10x_p2p_retry_pending_teardowns`) and returns `true` while any
-/// slot is still teardown-pending afterwards. The deferred UVM drain
+/// slot is still RETRYABLE-pending afterwards. Step 7: quarantined
+/// slots (endpoint gone/replaced, or reschedule budget exhausted) do
+/// not count — returning `true` for them would reschedule the deferred
+/// worker forever for work that can never confirm. The deferred UVM drain
 /// and the UVM file-release path call this because re-running the hold
 /// drain cannot retry a failed last-hold teardown — the holds are
 /// already gone by then — so without a sweep the slots strand, holding
@@ -1718,21 +2026,19 @@ pub(crate) fn ga10x_p2p_retry_pending_teardowns_all() -> bool {
     for &gpu in &gpus[..count] {
         ga10x_p2p_retry_pending_teardowns(gpu);
     }
-    ga10x_p2p_table().iter().any(|e| {
-        e.slots
-            .iter()
-            .any(|s| s.teardown_pending && s.remote_gpu_id != 0)
-    })
+    ga10x_p2p_table()
+        .iter()
+        .any(|e| e.slots.iter().any(|s| teardown_retryable(s)))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 fn ga10x_p2p_retry_pending_teardowns(gpu: u32) {
     for pa in 0..8u8 {
-        let Some((remote, pb)) = (match ga10x_p2p_entry(gpu) {
+        let Some((remote, pb, slot)) = (match ga10x_p2p_entry(gpu) {
             Some(e) => {
                 let sl = e.slots[pa as usize];
-                if sl.teardown_pending && sl.remote_gpu_id != 0 {
-                    Some((sl.remote_gpu_id, sl.remote_peer_id))
+                if teardown_retryable(&sl) {
+                    Some((sl.remote_gpu_id, sl.remote_peer_id, sl))
                 } else {
                     None
                 }
@@ -1741,8 +2047,25 @@ fn ga10x_p2p_retry_pending_teardowns(gpu: u32) {
         }) else {
             continue;
         };
+        // Step 7: before issuing the pair's cleanup, prove both
+        // endpoints still publish the sessions the pending teardown
+        // belongs to. A GPU that deactivated (no session token) or was
+        // replaced (a different token at the same GPU id) can never
+        // acknowledge the old pair's cleanup, and issuing it would land
+        // on the successor endpoint: quarantine the pair instead, so
+        // the drain stops rescheduling for it.
+        let cur_owner = crate::gsp_route::ga10x_p2p_session_token(gpu);
+        let cur_peer = crate::gsp_route::ga10x_p2p_session_token(remote);
+        if teardown_should_quarantine(&slot, cur_owner, cur_peer) {
+            ga10x_p2p_quarantine_pair(gpu, pa, remote, pb);
+            continue;
+        }
         if ga10x_p2p_try_teardown(gpu, pa, remote, pb) {
             ga10x_p2p_free_slots(gpu, pa, remote, pb);
+        } else {
+            // Charge the failure against the persisted cross-pass
+            // budget; reaching it quarantines the pair.
+            ga10x_p2p_note_teardown_retry_failure(gpu, pa, remote, pb);
         }
     }
 }
@@ -1777,6 +2100,15 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
         ga10x_p2p_retry_pending_teardowns(remote);
         // Item 4: a slot kept by a failed teardown blocks re-setup until a
         // retry of the teardown succeeds; never program over a live mailbox.
+        // Step 7: a QUARANTINED slot blocks re-setup for the rest of this
+        // module load — setup does NOT make a fresh teardown attempt
+        // against it. Quarantine means the endpoint that programmed the
+        // mailbox is gone or replaced (a fresh attempt could only land
+        // on the successor) or the reschedule budget is spent; the
+        // residue dies with the module load, the Step 4 accepted class
+        // for stranded slots. The head sweep above has already
+        // quarantined any slot whose sessions no longer match, so this
+        // check also covers a successor published at the same GPU id.
         if let Some(e) = ga10x_p2p_entry(local) {
             if let Some(slot) = e
                 .slots
@@ -1784,6 +2116,9 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
                 .find(|sl| sl.remote_gpu_id == remote && sl.teardown_pending)
                 .copied()
             {
+                if slot.teardown_quarantined {
+                    return None;
+                }
                 let pa = e
                     .slots
                     .iter()
@@ -1862,6 +2197,10 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
                     refcount: 0,
                     uvm_refcount: 0,
                     teardown_pending: true,
+                    teardown_quarantined: false,
+                    teardown_reschedules: 0,
+                    teardown_owner_session: p2p_session_token(local),
+                    teardown_peer_session: p2p_session_token(remote),
                 };
                 let eb = ga10x_p2p_entry(remote)?;
                 eb.slots[pb as usize] = Ga10xP2pSlot {
@@ -1870,6 +2209,10 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
                     refcount: 0,
                     uvm_refcount: 0,
                     teardown_pending: true,
+                    teardown_quarantined: false,
+                    teardown_reschedules: 0,
+                    teardown_owner_session: p2p_session_token(remote),
+                    teardown_peer_session: p2p_session_token(local),
                 };
                 return None;
             }
@@ -1881,6 +2224,10 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
             refcount: 1,
             uvm_refcount: 0,
             teardown_pending: false,
+            teardown_quarantined: false,
+            teardown_reschedules: 0,
+            teardown_owner_session: 0,
+            teardown_peer_session: 0,
         };
         let eb = ga10x_p2p_entry(remote)?;
         eb.slots[pb as usize] = Ga10xP2pSlot {
@@ -1889,6 +2236,10 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
             refcount: 1,
             uvm_refcount: 0,
             teardown_pending: false,
+            teardown_quarantined: false,
+            teardown_reschedules: 0,
+            teardown_owner_session: 0,
+            teardown_peer_session: 0,
         };
         Some((pa, pb))
     }
@@ -1948,15 +2299,32 @@ fn ga10x_p2p_teardown_if_unreferenced(local: u32, remote: u32) -> bool {
     })() else {
         return false;
     };
+    // Step 7: a quarantined pair is terminal — never issue its cleanup
+    // again, least of all from a release path that could now be acting
+    // on a successor endpoint. A pair already pending whose sessions
+    // no longer match (or whose budget is spent) quarantines here
+    // instead of spending another attempt sequence on it.
+    if let Some(e) = ga10x_p2p_entry(local) {
+        let slot = e.slots[pa as usize];
+        if slot.teardown_quarantined {
+            return false;
+        }
+        if slot.teardown_pending
+            && teardown_should_quarantine(
+                &slot,
+                crate::gsp_route::ga10x_p2p_session_token(local),
+                crate::gsp_route::ga10x_p2p_session_token(remote),
+            )
+        {
+            ga10x_p2p_quarantine_pair(local, pa, remote, pb);
+            return false;
+        }
+    }
     if ga10x_p2p_try_teardown(local, pa, remote, pb) {
         ga10x_p2p_free_slots(local, pa, remote, pb);
         true
     } else {
-        for (gpu, peer_slot) in [(local, pa), (remote, pb)] {
-            if let Some(e) = ga10x_p2p_entry(gpu) {
-                e.slots[peer_slot as usize].teardown_pending = true;
-            }
-        }
+        ga10x_p2p_mark_teardown_pending(local, pa, remote, pb);
         false
     }
 }

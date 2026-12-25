@@ -11793,6 +11793,28 @@ pub(crate) fn ga10x_p2p_gpu(gpu: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| fw::p2p_mailbox_arch_supported(g.boot_id()))
 }
 
+/// Step 7: identity of the GSP-RM session currently serving `gpu`'s P2P
+/// controls — the `(client, subdevice)` pair `ga10x_p2p_ctrl` issues
+/// through, packed into one token. `None` when the endpoint cannot serve
+/// a P2P control at all (not a published TU102..AD107 GPU, or its RM
+/// client/subdevice is not established): the same fail-closed condition
+/// under which `ga10x_p2p_ctrl` returns `None`. A pending teardown
+/// captures both endpoints' tokens when it is marked; a later token
+/// mismatch means the session that programmed the mailbox is gone and
+/// whatever session is published now is a different endpoint, so the
+/// old pair's cleanup must not be issued against it.
+pub(crate) fn ga10x_p2p_session_token(gpu: u32) -> Option<u64> {
+    if !ga10x_p2p_gpu(gpu) {
+        return None;
+    }
+    let g = ga10x::get(gpu)?;
+    let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
+    if c == 0 || s == 0 {
+        return None;
+    }
+    Some((u64::from(c) << 32) | u64::from(s))
+}
+
 /// True when `root` is a live kernel-managed VA-space PD3 root owned by GA10x GPU `gpu`.
 pub(crate) fn ga10x_has_vas_root(gpu: u32, root: u64) -> bool {
     if root == 0 {

@@ -4835,6 +4835,33 @@ impl ManagedRange {
             self.owner == 0 || tree.owner == self.owner
         }
     }
+
+    /// Step 7: true for a range `release_file` re-keyed to `KEPT_OWNER`
+    /// under the exhaustion fallback stamp 0. Such a range has NO
+    /// retirement identity: nothing can tell its own file's kept trees
+    /// from any other closed file's, so every consumer must treat it
+    /// fail-closed (below) instead of reading stamp 0 as an identity.
+    fn is_unattributed_kept(&self) -> bool {
+        self.owner == KEPT_OWNER && self.closed_owner == 0
+    }
+
+    /// Whether the deferred drain may clear this range's PTEs in
+    /// `tree` (`unmap_range_in`). This is the one consumer where a
+    /// cohort-wide match does harm: `matches_tree` on an unattributed
+    /// kept range (stamp 0, owner `KEPT_OWNER`) matches EVERY kept
+    /// tree, and unmapping this range's VA interval in an unrelated
+    /// file's tree would clear PTEs the GPU may still walk. Step 7:
+    /// unattributed ranges match NO tree for unmapping — their PTEs
+    /// are cleared by their own trees' retirement, and the backing is
+    /// freed by the drain's no-kept-trees catch-all once no kept tree
+    /// remains (see `drain_deferred_tlb_and_frees`). The FLUSH
+    /// consumers keep using `matches_tree`: there the cohort-wide
+    /// stamp-0 match is fail-closed in the safe direction (the range
+    /// waits for every kept tree's flush, never fewer), so it is
+    /// deliberately left as-is.
+    fn matches_tree_for_unmap(&self, tree: &SysmemPageTree) -> bool {
+        !self.is_unattributed_kept() && self.matches_tree(tree)
+    }
 }
 
 static NEXT_CLOSED_OWNER: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
@@ -4843,12 +4870,18 @@ static NEXT_CLOSED_OWNER: core::sync::atomic::AtomicU16 = core::sync::atomic::At
 /// identities still in use on any carrier. On total exhaustion (every
 /// non-zero identity in use) returns 0 — the no-stamp value: the close
 /// still completes, the file's trees and ranges are stamped 0, and its
-/// transferred holds carry stamp 0, which every consumer already
-/// treats conservatively (the drain releases stamp-0 holds only via
-/// its no-kept-trees catch-all, and `closed_owner` 0 never reads as
-/// another file's identity). Reusing a live identity would merge two
-/// files' drains; spinning for one would hang the close path, which
-/// runs with both the RM node mutex and the UVM mutex held.
+/// transferred holds carry stamp 0. Stamp 0 is NOT an identity and no
+/// consumer may read it as one (Step 7 — the round-6 claim that every
+/// consumer already treated it conservatively was wrong for ranges):
+/// the drain releases stamp-0 holds only via its no-kept-trees
+/// catch-all; stamp-0 ranges match kept trees cohort-wide for TLB
+/// flush gating only (fail-closed: they wait for every kept tree's
+/// flush), match NO tree for PTE unmapping
+/// (`ManagedRange::matches_tree_for_unmap`), and are freed via the
+/// same no-kept-trees catch-all once no kept tree remains. Reusing a
+/// live identity would merge two files' drains; spinning for one
+/// would hang the close path, which runs with both the RM node mutex
+/// and the UVM mutex held.
 fn next_closed_owner() -> u16 {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
@@ -5012,7 +5045,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             let mut all_unmapped = true;
             for tree in trees.iter_mut() {
                 if tree.active
-                    && slot.matches_tree(tree)
+                    && slot.matches_tree_for_unmap(tree)
                     && !tree.unmap_range_in(slot.base, total_len, split_tlb)
                 {
                     all_unmapped = false;
@@ -5044,9 +5077,21 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     }
     let mut any_pending_failed = false;
     if has_pending_free {
+        // Step 7 catch-all, mirroring the stamp-0 hold release in
+        // `ga10x_p2p_drain_transferred_holds`: an unattributed kept
+        // range (stamp 0) never unmaps in the loop above, so its
+        // `unmap_pending` can only clear once no kept tree remains —
+        // at which point no tree can still walk its PTEs (retired
+        // trees took their page tables with them) and the flush check
+        // below is vacuous. Without this, exhaustion-fallback ranges
+        // would leak their backing until module unload.
+        let any_kept_trees = trees.iter().any(|t| t.active && t.owner == KEPT_OWNER);
         for slot in ranges.iter_mut() {
             if !slot.pending_free {
                 continue;
+            }
+            if slot.unmap_pending && slot.is_unattributed_kept() && !any_kept_trees {
+                slot.unmap_pending = false;
             }
             let owner_flushed = !trees
                 .iter()
@@ -8067,6 +8112,52 @@ mod tests {
         // A range that is not pending-free carries nothing.
         range.pending_free = false;
         assert!(!closed_owner_in_use(&[], core::slice::from_ref(&range), 88));
+    }
+
+    #[test]
+    fn stamp_zero_kept_range_never_matches_tree_for_unmap() {
+        // Step 7 (new-surface: `matches_tree_for_unmap` /
+        // `is_unattributed_kept` did not exist pre-fix, so there is no
+        // pre-fix code for these assertions to fail against; the
+        // pre-fix aliasing is established by reading the old
+        // `matches_tree` owner branch, asserted below to still hold
+        // for the flush consumers).
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = KEPT_OWNER;
+        tree.closed_owner = 0;
+        // An unattributed kept range: re-keyed to KEPT_OWNER under
+        // the exhaustion fallback stamp 0.
+        let mut range = ManagedRange::empty();
+        range.pending_free = true;
+        range.owner = KEPT_OWNER;
+        range.closed_owner = 0;
+        assert!(range.is_unattributed_kept());
+        // Flush gating (`matches_tree`) still matches cohort-wide —
+        // fail-closed in the safe direction, deliberately unchanged.
+        assert!(range.matches_tree(&tree));
+        // PTE unmapping must NOT match: the drain would otherwise
+        // clear this range's VA interval in an unrelated kept tree.
+        assert!(!range.matches_tree_for_unmap(&tree));
+        // A stamp-0 kept TREE of another file is equally off-limits.
+        tree.closed_owner = 77;
+        assert!(!range.matches_tree_for_unmap(&tree));
+        // An attributed kept range (real identity) unmaps only in
+        // its own file's trees, exactly as `matches_tree` decides.
+        range.closed_owner = 77;
+        assert!(!range.is_unattributed_kept());
+        assert!(range.matches_tree_for_unmap(&tree));
+        tree.closed_owner = 78;
+        assert!(!range.matches_tree_for_unmap(&tree));
+        // A live (not re-keyed) range keeps owner matching for unmap.
+        let mut live = ManagedRange::empty();
+        live.owner = 1;
+        tree.owner = 1;
+        tree.closed_owner = 0;
+        assert!(!live.is_unattributed_kept());
+        assert!(live.matches_tree_for_unmap(&tree));
+        tree.owner = 2;
+        assert!(!live.matches_tree_for_unmap(&tree));
     }
 
     #[test]
