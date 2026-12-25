@@ -1357,9 +1357,40 @@ fn ga10x_p2p_uvm_forget_pair(a: u32, b: u32) {
     }
 }
 
+/// Moves every hold recorded for `owner` to `new_owner`, dropping a row
+/// whose (pair) `new_owner` already holds. Used when a closing UVM
+/// file's page trees are kept for deferred retirement: the file's holds
+/// are re-keyed to the kept-tree owner so the pair's UVM reference
+/// outlives the close, and the deferred drain releases them under the
+/// new owner once the last kept tree retires.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn ga10x_p2p_transfer_uvm_owner(owner: usize, new_owner: usize) {
+    if owner == 0 || new_owner == 0 || owner == new_owner {
+        return;
+    }
+    let holds = ga10x_p2p_uvm_holds();
+    for i in 0..holds.len() {
+        if holds[i].owner != owner {
+            continue;
+        }
+        let (local, remote) = (holds[i].local_gpu_id, holds[i].remote_gpu_id);
+        let dup = holds.iter().any(|h| {
+            h.owner == new_owner && h.local_gpu_id == local && h.remote_gpu_id == remote
+        });
+        if dup {
+            holds[i] = Ga10xUvmHold::EMPTY;
+        } else {
+            holds[i].owner = new_owner;
+        }
+    }
+}
+
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 mod uvm_hold_tests {
-    use super::{ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold, ga10x_p2p_uvm_holds, Ga10xUvmHold};
+    use super::{
+        ga10x_p2p_transfer_uvm_owner, ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold,
+        ga10x_p2p_uvm_holds, ga10x_p2p_uvm_pair_held, Ga10xUvmHold,
+    };
 
     /// The full-table path of the F3 hold acquisition: once all 128
     /// rows are recorded, a new owner's hold must FAIL (the peer_id
@@ -1387,6 +1418,47 @@ mod uvm_hold_tests {
         ga10x_p2p_uvm_forget_pair(local, remote);
         assert!(ga10x_p2p_uvm_hold(0x9999, local, remote));
         ga10x_p2p_uvm_forget_pair(local, remote);
+    }
+
+    #[test]
+    fn uvm_hold_transfer_rekeys_holds_and_drops_duplicates() {
+        let _lock = super::lock_test_engine_pool();
+        for h in ga10x_p2p_uvm_holds().iter_mut() {
+            *h = Ga10xUvmHold::EMPTY;
+        }
+        let (owner_a, owner_k) = (0xAAAAusize, 0xFFFFusize);
+        assert!(ga10x_p2p_uvm_hold(owner_a, 11, 22));
+        assert!(ga10x_p2p_uvm_hold(owner_a, 11, 33));
+        assert!(ga10x_p2p_uvm_hold(owner_k, 11, 22));
+        ga10x_p2p_transfer_uvm_owner(owner_a, owner_k);
+        let holds = ga10x_p2p_uvm_holds();
+        assert!(holds.iter().all(|h| h.owner != owner_a));
+        let count_k = |local: u32, remote: u32| {
+            holds
+                .iter()
+                .filter(|h| {
+                    h.owner == owner_k && h.local_gpu_id == local && h.remote_gpu_id == remote
+                })
+                .count()
+        };
+        assert_eq!(count_k(11, 22), 1);
+        assert_eq!(count_k(11, 33), 1);
+        assert!(ga10x_p2p_uvm_pair_held(11, 22));
+        assert!(ga10x_p2p_uvm_pair_held(11, 33));
+        // Zero / identity transfers are no-ops.
+        ga10x_p2p_transfer_uvm_owner(0, owner_k);
+        ga10x_p2p_transfer_uvm_owner(owner_k, 0);
+        ga10x_p2p_transfer_uvm_owner(owner_k, owner_k);
+        let holds = ga10x_p2p_uvm_holds();
+        assert_eq!(
+            holds
+                .iter()
+                .filter(|h| h.owner == owner_k)
+                .count(),
+            2
+        );
+        ga10x_p2p_uvm_forget_pair(11, 22);
+        ga10x_p2p_uvm_forget_pair(11, 33);
     }
 }
 
@@ -1424,7 +1496,10 @@ fn ga10x_p2p_reclaim_empty(gpu: u32) {
 /// contract: an already-programmed pair is refcounted and returned as-is; a fresh
 /// pair takes the first free slot on each GPU with refcount 1. The slots are
 /// committed to the table only AFTER the hardware setup succeeds — a failed
-/// control leaves no pair state behind, and `None` is returned.
+/// control leaves no pair state behind, and `None` is returned. Exception:
+/// a setup whose rollback itself fails (`FailedPending`) leaves both slots
+/// behind as zero-reference teardown-pending, so a later setup/release can
+/// retry the teardown instead of programming over a live mailbox.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)> {
     unsafe {
@@ -1499,10 +1574,39 @@ pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)
             ga10x_p2p_reclaim_empty(remote);
             return None;
         };
-        if !crate::gsp_route::ga10x_setup_p2p_mailbox(local, bar0_l, remote, bar0_r, pa, pb) {
-            ga10x_p2p_reclaim_empty(local);
-            ga10x_p2p_reclaim_empty(remote);
-            return None;
+        match crate::gsp_route::ga10x_setup_p2p_mailbox(local, bar0_l, remote, bar0_r, pa, pb) {
+            crate::gsp_route::Ga10xMailboxSetup::Programmed => {}
+            crate::gsp_route::Ga10xMailboxSetup::FailedClean => {
+                ga10x_p2p_reclaim_empty(local);
+                ga10x_p2p_reclaim_empty(remote);
+                return None;
+            }
+            crate::gsp_route::Ga10xMailboxSetup::FailedPending => {
+                // The rollback itself failed, so the firmware may still
+                // hold part of this pair's programming: keep both slots
+                // as zero-reference teardown-pending (the state the
+                // release paths and this function's own head already
+                // retry) instead of returning the indices to the free
+                // pool, where a fresh setup could program over a live
+                // mailbox.
+                let ea = ga10x_p2p_entry(local)?;
+                ea.slots[pa as usize] = Ga10xP2pSlot {
+                    remote_gpu_id: remote,
+                    remote_peer_id: pb,
+                    refcount: 0,
+                    uvm_refcount: 0,
+                    teardown_pending: true,
+                };
+                let eb = ga10x_p2p_entry(remote)?;
+                eb.slots[pb as usize] = Ga10xP2pSlot {
+                    remote_gpu_id: local,
+                    remote_peer_id: pa,
+                    refcount: 0,
+                    uvm_refcount: 0,
+                    teardown_pending: true,
+                };
+                return None;
+            }
         }
         let ea = ga10x_p2p_entry(local)?;
         ea.slots[pa as usize] = Ga10xP2pSlot {
@@ -1679,18 +1783,28 @@ pub(crate) unsafe fn ga10x_p2p_release_uvm_owner(owner: usize) {
     // Collect this owner's ordered pairs first (at most
     // MAX_LIVE_GPUS * (MAX_LIVE_GPUS - 1) exist), drop the entries, then
     // release the pairs no owner holds any more.
-    let mut pairs = [(0u32, 0u32); 64];
+    // The direct `[(0u32, 0u32); 64]` fill lowers to a GOT-addressed
+    // memset libcall, which the repo module gate rejects and the kernel
+    // loader would refuse at insmod; the buffer is therefore created
+    // uninitialized and zeroed/stored/read through the le::idx idiom
+    // (src/nvidia/src/le.rs), matching the repo's prescribed pattern.
+    let mut pair_bytes = core::mem::MaybeUninit::<[u8; 64 * 8]>::uninit();
+    let pair_bytes = unsafe { pair_bytes.assume_init_mut() };
+    nv_rs_core::le::idx::zero(pair_bytes);
     let mut count = 0usize;
     for h in ga10x_p2p_uvm_holds().iter_mut() {
         if h.owner == owner {
-            if count < pairs.len() {
-                pairs[count] = (h.local_gpu_id, h.remote_gpu_id);
+            if count < 64 {
+                nv_rs_core::le::idx::put_u32(pair_bytes, count * 8, h.local_gpu_id);
+                nv_rs_core::le::idx::put_u32(pair_bytes, count * 8 + 4, h.remote_gpu_id);
                 count += 1;
             }
             *h = Ga10xUvmHold::EMPTY;
         }
     }
-    for &(local, remote) in &pairs[..count] {
+    for i in 0..count {
+        let local = nv_rs_core::le::idx::u32(pair_bytes, i * 8);
+        let remote = nv_rs_core::le::idx::u32(pair_bytes, i * 8 + 4);
         if !ga10x_p2p_uvm_pair_held(local, remote) {
             unsafe { ga10x_p2p_release_uvm(local, remote) };
         }
@@ -8058,6 +8172,17 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
         if bar1_phys_base == 0 || bar1_mapped == 0 || end > bar1_mapped {
             return -34; // -ERANGE
         }
+        // The mailbox exclusion in static_bar1_mappable must hold on
+        // this fallback too — query_modeset_rm_mem returns no BAR1
+        // address for a mailbox-overlapping allocation and the C
+        // caller (nvidia_rs_modeset.c) then accepts this function's
+        // address as framebuffer memory; without the check the mailbox
+        // slice is handed out as FB memory on mailbox-reserved GPUs.
+        if crate::gsp_route::ga10x_p2p_gpu(gpu_id)
+            && nv_rs_core::gpu::ga10x_gsp::p2p_segment_hits_mailbox(bar1_mapped, vram_offset, size)
+        {
+            return -34; // -ERANGE
+        }
         *out_bar1_phys = bar1_phys_base.saturating_add(vram_offset);
         0
     }
@@ -10400,6 +10525,7 @@ pub struct DmabufPin {
 fn resolve_dmabuf_bar1_ranges_with(
     vram_runs: &[(u64, u64)],
     static_end: u64,
+    mailbox_reserved: bool,
     dyn_active: bool,
     dyn_live: bool,
     max_ranges: u32,
@@ -10409,6 +10535,17 @@ fn resolve_dmabuf_bar1_ranges_with(
     use nv_rs_core::rmapi::status;
 
     out_ranges.clear();
+    // The CPU mapping and scatter paths already refuse ranges
+    // intersecting the reserved mailbox slice; this resolver must
+    // refuse them too, on both its static and dynamic branches, or an
+    // importer receives a BAR1 address aliasing the mailbox.
+    if mailbox_reserved
+        && vram_runs.iter().any(|&(phys, len)| {
+            nv_rs_core::gpu::ga10x_gsp::p2p_segment_hits_mailbox(static_end, phys, len)
+        })
+    {
+        return Err(status::INVALID_ADDRESS);
+    }
     let mut pieces = crate::kernel_vec::AutoKernelVec::new();
     let mut dyn_pairs = crate::kernel_vec::AutoKernelVec::new();
     let _has_static = split_hybrid_bar1_pairs(vram_runs, static_end, &mut pieces.0, &mut dyn_pairs.0)?;
@@ -10587,6 +10724,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
             match resolve_dmabuf_bar1_ranges_with(
                 vram_runs.0.as_slice(),
                 static_end,
+                crate::gsp_route::ga10x_p2p_gpu(obj.gpu),
                 dyn_active,
                 dyn_live,
                 max_ranges,
@@ -10796,6 +10934,7 @@ mod dmabuf_hybrid_bar1_tests {
         let (c0, n0) = resolve_dmabuf_bar1_ranges_with(
             &[(70 * MIB, 2 * MIB)],
             static_end,
+            false,
             true,
             true,
             4,
@@ -10814,6 +10953,7 @@ mod dmabuf_hybrid_bar1_tests {
         let (c_probe, n_probe) = resolve_dmabuf_bar1_ranges_with(
             &[(70 * MIB, 4 * MIB)],
             static_end,
+            false,
             true,
             true,
             0,
@@ -10830,6 +10970,7 @@ mod dmabuf_hybrid_bar1_tests {
         let (c1, n1) = resolve_dmabuf_bar1_ranges_with(
             &[(70 * MIB, 4 * MIB)],
             static_end,
+            false,
             true,
             true,
             n_probe,
@@ -10847,6 +10988,7 @@ mod dmabuf_hybrid_bar1_tests {
         let (c2, n2) = resolve_dmabuf_bar1_ranges_with(
             &[(1024 * MIB, 4 * MIB)],
             static_end,
+            false,
             true,
             true,
             4,
@@ -10864,6 +11006,7 @@ mod dmabuf_hybrid_bar1_tests {
         let (c3, n3) = resolve_dmabuf_bar1_ranges_with(
             &[(1025 * MIB, MIB)],
             static_end,
+            false,
             true,
             true,
             4,
@@ -10882,6 +11025,7 @@ mod dmabuf_hybrid_bar1_tests {
         let (c_ovf, n_ovf) = resolve_dmabuf_bar1_ranges_with(
             &[(70 * MIB, MIB), (1536 * MIB, MIB)],
             static_end,
+            false,
             true,
             true,
             1,
@@ -10898,6 +11042,7 @@ mod dmabuf_hybrid_bar1_tests {
         let err = resolve_dmabuf_bar1_ranges_with(
             &[(1536 * MIB, MIB)],
             static_end,
+            false,
             true,
             false,
             4,
@@ -10915,6 +11060,66 @@ mod dmabuf_hybrid_bar1_tests {
         ops.unmap_dyn(c1);
         assert_eq!(ops.hw.stats().unwrap().0, initial_avail);
         ops.hw.clear_and_free();
+    }
+
+    #[test]
+    fn dmabuf_ranges_refuse_the_reserved_mailbox_slice() {
+        let mut ops = TestHybridOps {
+            io: MockBar1Io::new(),
+            hw: DynamicBar1Hw::new(),
+            map_calls: 0,
+        };
+        // TU106-style static part: static_end = 106 MiB, so the reserved
+        // mailbox slice is [105.5 MiB, 106 MiB).
+        let static_end = 106 * MIB;
+        let mut ranges = crate::kernel_vec::AutoKernelVec::new();
+
+        // A run wholly in the slice is refused when the mailbox is reserved.
+        let err = resolve_dmabuf_bar1_ranges_with(
+            &[(106 * MIB - 512 * 1024, 512 * 1024)],
+            static_end,
+            true,
+            false,
+            false,
+            4,
+            &mut ops,
+            &mut ranges.0,
+        );
+        assert_eq!(err, Err(nv_rs_core::rmapi::status::INVALID_ADDRESS));
+
+        // A run ending exactly at the slice base succeeds with one static range.
+        let (c, n) = resolve_dmabuf_bar1_ranges_with(
+            &[(105 * MIB, 512 * 1024)],
+            static_end,
+            true,
+            false,
+            false,
+            4,
+            &mut ops,
+            &mut ranges.0,
+        )
+        .expect("run ending at mailbox slice base");
+        assert_eq!(c, 0);
+        assert_eq!(n, 1);
+        assert_eq!(ranges.0.as_slice().len(), 1);
+        assert_eq!(ranges.0.as_slice()[0].bar1_offset, 105 * MIB);
+        assert_eq!(ranges.0.as_slice()[0].size, 512 * 1024);
+
+        // The in-slice run succeeds when the gate is off.
+        let (c, n) = resolve_dmabuf_bar1_ranges_with(
+            &[(106 * MIB - 512 * 1024, 512 * 1024)],
+            static_end,
+            false,
+            false,
+            false,
+            4,
+            &mut ops,
+            &mut ranges.0,
+        )
+        .expect("in-slice run with mailbox gate off");
+        assert_eq!(c, 0);
+        assert_eq!(n, 1);
+        assert_eq!(ranges.0.as_slice().len(), 1);
     }
 }
 

@@ -5735,8 +5735,17 @@ unsafe fn release_file(file: *mut UvmFile) {
         // F3: drop this file's GA10x P2P holds now that its peer mappings
         // are gone; a pair whose last UVM owner this was gets its UVM
         // reference released (and the deferred mailbox teardown runs).
+        // Follow-up: when a tree was kept for deferred retirement
+        // (`pending`), its peer PTEs were NOT torn down — the channel
+        // stop or UNSET that would clear them is unconfirmed — so the
+        // holds move to KEPT_OWNER instead, and the deferred drain
+        // releases them once the last kept tree retires.
         #[cfg(not(nv_rs_edu_guest))]
-        rmapi_node::ga10x_p2p_release_uvm_owner(owner);
+        if pending {
+            rmapi_node::ga10x_p2p_transfer_uvm_owner(owner, KEPT_OWNER);
+        } else {
+            rmapi_node::ga10x_p2p_release_uvm_owner(owner);
+        }
         #[cfg(not(feature = "host"))]
         if pending {
             crate::uvm_interface_ffi::queue_backing_reclaim();
@@ -5779,6 +5788,14 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
                 // Retiring a blocking tree can unblock pending managed backing even when
                 // the managed flush retry budget was exhausted on the first pass above.
                 drain_deferred_tlb_and_frees(true);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if !trees.iter().any(|t| t.active && t.owner == KEPT_OWNER) {
+                // The last tree kept by a closed file has retired: drop
+                // the GA10x P2P holds release_file transferred to
+                // KEPT_OWNER, so the pair's UVM reference (and the
+                // deferred mailbox teardown) follows the final drain.
+                rmapi_node::ga10x_p2p_release_uvm_owner(KEPT_OWNER);
             }
             removal_pending || pending_unset || flush_retry
         })

@@ -12362,13 +12362,27 @@ fn ga10x_setup_p2p_mailbox_one_way(
     back == tag
 }
 
+/// Outcome of [`ga10x_setup_p2p_mailbox`]: programmed, failed with the
+/// pair confirmed torn back down, or failed with cleanup unconfirmed
+/// (a rollback control itself failed, so the firmware may still hold
+/// part of the pair's programming).
+pub(crate) enum Ga10xMailboxSetup {
+    Programmed,
+    FailedClean,
+    FailedPending,
+}
+
 /// Q156: programs the PCIe P2P mailbox between two GA10x GPUs run by GSP-RM, mirroring
 /// stock's `kbusCreateP2PMappingForMailbox_GM200` (`kern_bus_gm200.c:345` ff.):
 /// `HSHUB_PEER_CONN_CONFIG` with `programPciePeerMask = 1 << peer_id` (all other
 /// fields 0) on BOTH GPUs, then [`ga10x_setup_p2p_mailbox_one_way`] in both
-/// directions. Returns `true` only when every control returned `NV_OK`; on any
-/// failure the pair is torn back down (best effort) and `false` is returned, so the
-/// caller never hands out a peer_id for an unprogrammed pair.
+/// directions. Returns [`Ga10xMailboxSetup::Programmed`] only when every control
+/// returned `NV_OK`; on any failure the pair is torn back down and the outcome is
+/// [`Ga10xMailboxSetup::FailedClean`] when that teardown succeeded or
+/// [`Ga10xMailboxSetup::FailedPending`] when it did not — after `FailedPending`
+/// the caller must not reuse the pair's slots until a teardown succeeds, so it
+/// never hands out a peer_id for an unprogrammed pair nor programs over a live
+/// mailbox.
 #[inline(never)]
 pub(crate) fn ga10x_setup_p2p_mailbox(
     local: u32,
@@ -12377,11 +12391,11 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
     bar0_remote: u64,
     peer_local: u8,
     peer_remote: u8,
-) -> bool {
+) -> Ga10xMailboxSetup {
     // Item 1 arch gate: no HSHUB/mailbox programming (and no WREQMB tag
     // writes, which happen inside the one-way setup) off TU102..AD107.
     if !ga10x_p2p_gpu(local) || !ga10x_p2p_gpu(remote) {
-        return false;
+        return Ga10xMailboxSetup::FailedClean;
     }
     let mut hshub_issued = false;
     for (gpu, peer) in [(local, peer_local), (remote, peer_remote)] {
@@ -12413,19 +12427,28 @@ pub(crate) fn ga10x_setup_p2p_mailbox(
             // leave that GPU's HSHUB peer programmed with no owner: unwind the
             // pair (best effort) before reporting failure, as the one-way
             // failure path below already does.
-            if hshub_issued {
-                let _ = ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
+            if !hshub_issued {
+                return Ga10xMailboxSetup::FailedClean;
             }
-            return false;
+            let cleaned = ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
+            return if cleaned {
+                Ga10xMailboxSetup::FailedClean
+            } else {
+                Ga10xMailboxSetup::FailedPending
+            };
         }
     }
     if ga10x_setup_p2p_mailbox_one_way(local, bar0_local, remote, bar0_remote, peer_local, peer_remote)
         && ga10x_setup_p2p_mailbox_one_way(remote, bar0_remote, local, bar0_local, peer_remote, peer_local)
     {
-        return true;
+        return Ga10xMailboxSetup::Programmed;
     }
-    let _ = ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
-    false
+    let cleaned = ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
+    if cleaned {
+        Ga10xMailboxSetup::FailedClean
+    } else {
+        Ga10xMailboxSetup::FailedPending
+    }
 }
 
 /// Q156: tears one GA10x P2P pair down, mirroring stock's `kbusDestroyMailbox`
