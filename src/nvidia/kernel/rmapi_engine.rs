@@ -13135,8 +13135,23 @@ impl Engine for LiveEnginePool {
         // This is where `Node`'s P2P-object free path (`gpu.rs`, `Kind::P2p`)
         // reaches the table, exactly as it reaches the LiveEngine teardown.
         #[cfg(not(nv_rs_edu_guest))]
-        unsafe {
-            crate::rmapi_node::ga10x_p2p_release(gpu_a, gpu_b);
+        {
+            // Step 9 (round-9 Item 2): this object-only path is the
+            // one release that previously arranged no recovery pass —
+            // when the final reference's synchronous teardown cannot
+            // confirm cleanup, the pair goes teardown-pending and the
+            // release now reports it, so schedule the same deferred
+            // worker the UVM release paths use (`queue_backing_reclaim`
+            // runs the backing reclaim and the deferred drain, whose
+            // passes sweep pending P2P teardowns and reschedule while
+            // any remain).
+            let teardown_pending = unsafe { crate::rmapi_node::ga10x_p2p_release(gpu_a, gpu_b) };
+            #[cfg(not(feature = "host"))]
+            if teardown_pending {
+                crate::uvm_interface_ffi::queue_backing_reclaim();
+            }
+            #[cfg(feature = "host")]
+            let _ = teardown_pending;
         }
     }
 
