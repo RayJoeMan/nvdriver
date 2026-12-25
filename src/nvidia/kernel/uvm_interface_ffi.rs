@@ -474,6 +474,24 @@ const NODE_TRY_COUNT: u32 = 100;
 #[cfg(not(nv_rs_edu_guest))]
 const NODE_TRY_SLEEP_US: u32 = 1000;
 
+// Step 12 (round-12): `nv_rs_uvm_iface_get_p2p_caps` repeats its whole pass
+// this many times when a pass answers `BUSY_RETRY`, sleeping
+// `P2P_CAPS_NODE_ROUND_SLEEP_US` between passes with the bridge lock
+// released. One pass already waits out `NODE_TRY_COUNT` x
+// `NODE_TRY_SLEEP_US` (~99 ms) inside `NodeTryGuard::acquire`; the round
+// loop stretches the total window to ~9.85 s (50 x ~99 ms of in-pass waits
+// plus 49 x 100 ms between passes) — the scale of one GSP RPC timeout
+// (`RPC_TIMEOUT_MS`, 10 s) — because the holders this lookup contends with
+// (PM suspend cleanup running a full GSP teardown, RMAPI operations parked
+// in an RPC) hold the node mutex for whole RPC waits, not for the short
+// critical sections the setup entry points were shaped against. The window
+// is bounded: a holder still parked after it (a hung GSP is the realistic
+// case, where every path fails anyway) still surfaces `BUSY_RETRY`.
+#[cfg(not(nv_rs_edu_guest))]
+const P2P_CAPS_NODE_ROUNDS: u32 = 50;
+#[cfg(not(nv_rs_edu_guest))]
+const P2P_CAPS_NODE_ROUND_SLEEP_US: u32 = 100_000;
+
 // Protected by nv_rs_rm_api_lock. Each new dup or retain first drains both tables
 // under the node mutex. Until the next drain, each live slot can be released once:
 // at most MAX_UVM_DUPED_HANDLES memory pins and MAX_UVM_RETAINED_CHANNELS channel pins.
@@ -4514,7 +4532,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_decrypt(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
+/// One pass of `nv_rs_uvm_iface_get_p2p_caps` under the bridge lock,
+/// answering `BUSY_RETRY` when the node try-guard's in-pass wait expires.
+/// The entry point below owns the retry contract around this pass.
+unsafe fn get_p2p_caps_once(
     dev_a: u64,
     dev_b: u64,
     out_caps: *mut UvmGpuP2PCapsParams,
@@ -4550,11 +4571,19 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
                     // BLOCK on the node mutex (the lock-order gate's
                     // `test_d_no_blocking_locks`), so the established
                     // try-guard shape is used: while PM cleanup holds
-                    // the mutex the lookup cannot run at all — the
-                    // entry point answers `BUSY_RETRY` and stock UVM
-                    // retries, exactly as the setup entry points do —
-                    // and while the guard is held PM cleanup cannot
-                    // free the object mid-lookup. The lookup's other
+                    // the mutex the lookup cannot run at all, and while
+                    // the guard is held PM cleanup cannot free the
+                    // object mid-lookup. Step 11's claim that stock UVM
+                    // retries a `BUSY_RETRY` answer was WRONG (Step 12,
+                    // round-12, verified against the 580.178.04 UVM
+                    // sources: the only caller, `get_parent_p2p_caps`
+                    // in uvm_gpu.c, propagates any error — through
+                    // NVLink discovery it fails `add_gpu` and removes
+                    // the GPU — and no UVM caller of any interface
+                    // function retries one). So the retry lives HERE:
+                    // on exhaustion this pass answers `BUSY_RETRY` and
+                    // `nv_rs_uvm_iface_get_p2p_caps` repeats the whole
+                    // pass (see `P2P_CAPS_NODE_ROUNDS`). The lookup's other
                     // callers (the setup and mapping paths) already run
                     // under the node mutex and are not routed through
                     // here, so nothing double-locks: this entry point
@@ -4598,6 +4627,45 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
                 NvStatus::OK.0
             }
             Err(st) => st.0,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
+    dev_a: u64,
+    dev_b: u64,
+    out_caps: *mut UvmGpuP2PCapsParams,
+) -> u32 {
+    unsafe {
+        // Step 12 (round-12): the caller contract for this entry point is
+        // that contention is retried HERE, not by the caller — stock UVM
+        // (580.178.04) retries nothing (see `get_p2p_caps_once`). A pass
+        // that answers `BUSY_RETRY` is repeated up to
+        // `P2P_CAPS_NODE_ROUNDS` times; the bridge lock is released
+        // between passes (each pass takes and drops it), and the sleep
+        // between passes is a real `usleep_range`/`msleep`, so a holder
+        // parked in an RPC gets both the CPU and the wall time to finish.
+        // Only `BUSY_RETRY` is retried: in this entry point it can come
+        // solely from the node try-guard's exhaustion (the dispatch
+        // layer's `get_p2p_caps` never returns it), and every other
+        // status is the pass's final answer, returned at once.
+        #[cfg(nv_rs_edu_guest)]
+        {
+            get_p2p_caps_once(dev_a, dev_b, out_caps)
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let mut round = 1;
+            loop {
+                let st = get_p2p_caps_once(dev_a, dev_b, out_caps);
+                if st != nv_rs_core::uvm::status::BUSY_RETRY.0 || round == P2P_CAPS_NODE_ROUNDS {
+                    return st;
+                }
+                nv_rs_os_sleep_us(P2P_CAPS_NODE_ROUND_SLEEP_US);
+                round += 1;
+            }
         }
     }
 }
@@ -5137,4 +5205,36 @@ fn p2p_caps_lookup_takes_node_mutex_around_peer_id_lookup() {
     assert_eq!(crate::rmapi_node::test_node_locks(), locks_before);
     assert_eq!(caps.peer_ids, [INVALID_PEER_ID, INVALID_PEER_ID]);
     unsafe { *test_iface_registry() = new_iface_registry() };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn p2p_caps_node_retry_window_is_rpc_scale_and_bounded() {
+    // Step 12 (round-12): the caps entry point — not stock UVM — owns the
+    // retry for node-mutex contention (see `P2P_CAPS_NODE_ROUNDS`). Stated
+    // plainly: the host harness cannot observe the retry itself — the
+    // trylock shim always succeeds on the first attempt and is not
+    // counted, so no host test can make a pass answer `BUSY_RETRY` — so
+    // this test pins the observable contract around it instead: the retry
+    // is bounded (more than one pass, finitely many), and its minimum
+    // total window, computed from the same constants the loop runs on, is
+    // RPC-scale (>= 9 s of the 10 s `RPC_TIMEOUT_MS` scale), because the
+    // contending holders hold the node mutex for whole RPC waits. The
+    // window arithmetic: each pass waits at least
+    // (NODE_TRY_COUNT - 1) x NODE_TRY_SLEEP_US inside `acquire`, and each
+    // inter-pass gap sleeps P2P_CAPS_NODE_ROUND_SLEEP_US once.
+    assert!(P2P_CAPS_NODE_ROUNDS > 1);
+    let in_pass_us = u64::from(P2P_CAPS_NODE_ROUNDS)
+        * u64::from(NODE_TRY_COUNT - 1)
+        * u64::from(NODE_TRY_SLEEP_US);
+    let between_us =
+        u64::from(P2P_CAPS_NODE_ROUNDS - 1) * u64::from(P2P_CAPS_NODE_ROUND_SLEEP_US);
+    assert!(
+        in_pass_us + between_us >= 9_000_000,
+        "caps retry window {} us is below RPC scale",
+        in_pass_us + between_us
+    );
+    // The uncontended contract is unchanged: a registered pair with no
+    // programmed peer ids still answers OK on the first pass (the
+    // Step 11 test above pins the full shape of that answer).
 }
