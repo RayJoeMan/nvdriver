@@ -1399,13 +1399,32 @@ pub(crate) fn ga10x_p2p_transfer_uvm_owner(owner: usize, new_owner: usize, retir
     }
 }
 
+/// True while a transferred hold row of `kept_owner` still carries
+/// retirement identity `retirement`. The deferred drain has not
+/// necessarily released such a stamp yet, so `next_closed_owner` must
+/// not reissue it: the new file's transferred holds would merge under
+/// the old stamp and strand until the old file's trees retire.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn ga10x_p2p_retirement_in_use(kept_owner: usize, retirement: u16) -> bool {
+    retirement_in_use_in(ga10x_p2p_uvm_holds(), kept_owner, retirement)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retirement_in_use_in(holds: &[Ga10xUvmHold], kept_owner: usize, retirement: u16) -> bool {
+    retirement != 0
+        && holds
+            .iter()
+            .any(|h| h.owner == kept_owner && h.retirement == retirement)
+}
+
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 mod uvm_hold_tests {
     use super::{
         ga10x_p2p_drain_transferred_holds, ga10x_p2p_entry, ga10x_p2p_entry_or_new,
-        ga10x_p2p_release_uvm_owner, ga10x_p2p_retry_pending_teardowns,
-        ga10x_p2p_transfer_uvm_owner, ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold,
-        ga10x_p2p_uvm_holds, ga10x_p2p_uvm_pair_held, Ga10xP2pSlot, Ga10xUvmHold,
+        ga10x_p2p_release_uvm_owner, ga10x_p2p_retirement_in_use,
+        ga10x_p2p_retry_pending_teardowns, ga10x_p2p_transfer_uvm_owner,
+        ga10x_p2p_uvm_forget_pair, ga10x_p2p_uvm_hold, ga10x_p2p_uvm_holds,
+        ga10x_p2p_uvm_pair_held, retirement_in_use_in, Ga10xP2pSlot, Ga10xUvmHold,
     };
 
     /// The full-table path of the F3 hold acquisition: once all 128
@@ -1568,6 +1587,31 @@ mod uvm_hold_tests {
         unsafe { ga10x_p2p_drain_transferred_holds(owner_k, &[], false) };
         assert!(!ga10x_p2p_uvm_pair_held(11, 22));
         assert!(ga10x_p2p_uvm_holds().iter().all(|h| h.owner == 0));
+    }
+
+    #[test]
+    fn retirement_in_use_tracks_transferred_hold_stamps() {
+        let _lock = super::lock_test_engine_pool();
+        for h in ga10x_p2p_uvm_holds().iter_mut() {
+            *h = Ga10xUvmHold::EMPTY;
+        }
+        let (owner_a, owner_k) = (0xAAAAusize, 0xFFFFusize);
+        assert!(ga10x_p2p_uvm_hold(owner_a, 11, 22));
+        // A live (untransferred) hold carries no retirement identity.
+        assert!(!ga10x_p2p_retirement_in_use(owner_k, 5));
+        ga10x_p2p_transfer_uvm_owner(owner_a, owner_k, 5);
+        assert!(ga10x_p2p_retirement_in_use(owner_k, 5));
+        assert!(!ga10x_p2p_retirement_in_use(owner_k, 9));
+        // The stamp belongs to the kept owner only, and 0 is never in use.
+        assert!(!ga10x_p2p_retirement_in_use(owner_a, 5));
+        assert!(!ga10x_p2p_retirement_in_use(owner_k, 0));
+        // The pure helper agrees on a synthetic slice.
+        let holds = ga10x_p2p_uvm_holds();
+        assert!(retirement_in_use_in(holds, owner_k, 5));
+        assert!(!retirement_in_use_in(holds, owner_k, 0));
+        for h in ga10x_p2p_uvm_holds().iter_mut() {
+            *h = Ga10xUvmHold::EMPTY;
+        }
     }
 
     #[test]

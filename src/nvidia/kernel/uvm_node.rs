@@ -4840,12 +4840,49 @@ impl ManagedRange {
 static NEXT_CLOSED_OWNER: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
 
 fn next_closed_owner() -> u16 {
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+    next_closed_owner_with(
+        || NEXT_CLOSED_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+        |id| {
+            let in_use = closed_owner_in_use(trees.as_slice(), ranges.as_slice(), id);
+            #[cfg(not(nv_rs_edu_guest))]
+            let in_use = in_use || rmapi_node::ga10x_p2p_retirement_in_use(KEPT_OWNER, id);
+            in_use
+        },
+    )
+}
+
+/// Draws candidates from `draw` until one is neither 0 nor in use, and
+/// returns it. Termination: the in-use identities are bounded by the
+/// kept trees plus the pending-free kept ranges plus the 128 rows of
+/// the transferred-hold table — all far below the 65535 non-zero
+/// identities — and every draw advances the shared counter, so a free
+/// identity is reached within (in-use count + 1) draws.
+fn next_closed_owner_with(mut draw: impl FnMut() -> u16, in_use: impl Fn(u16) -> bool) -> u16 {
     loop {
-        let id = NEXT_CLOSED_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if id != 0 {
+        let id = draw();
+        if id != 0 && !in_use(id) {
             return id;
         }
     }
+}
+
+/// True when retirement identity `id` is still carried by a kept tree
+/// (an active `KEPT_OWNER` tree's `closed_owner` — exactly the deferred
+/// drain's live set) or by a pending-free managed range re-keyed to
+/// `KEPT_OWNER` (whose deferred flush gating matches on `closed_owner`
+/// via `ManagedRange::matches_tree`). Reissuing such an identity would
+/// merge two closed files under one stamp: the newer file's holds and
+/// frees would be gated on the older file's trees, and vice versa.
+fn closed_owner_in_use(trees: &[SysmemPageTree], ranges: &[ManagedRange], id: u16) -> bool {
+    id != 0
+        && (trees
+            .iter()
+            .any(|t| t.active && t.owner == KEPT_OWNER && t.closed_owner == id)
+            || ranges
+                .iter()
+                .any(|r| r.pending_free && r.owner == KEPT_OWNER && r.closed_owner == id))
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
@@ -5772,6 +5809,20 @@ unsafe fn release_file(file: *mut UvmFile) {
     }
 }
 
+/// The deferred drain's retry decision: the worker must run again when
+/// any outcome of the pass still has work behind it — a removal still
+/// pending, an `UNSET` still unconfirmed, a managed flush still asking
+/// for a retry, or the per-identity live-set collection failing, whose
+/// skipped hold release is only safe while a later pass retries it.
+fn drain_retry_needed(
+    removal_pending: bool,
+    pending_unset: bool,
+    flush_retry: bool,
+    collection_oom: bool,
+) -> bool {
+    removal_pending || pending_unset || flush_retry || collection_oom
+}
+
 /// Drains deferred GPU TLB flushes and page frees. True when the deferred worker should run
 /// again: a page-tree removal is still pending, or a managed flush is unconfirmed and the worker
 /// has not used its [`MANAGED_FLUSH_WORKER_TRIES`] reschedules.
@@ -5805,7 +5856,7 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
                 drain_deferred_tlb_and_frees(true);
             }
             #[cfg(not(nv_rs_edu_guest))]
-            {
+            let collection_oom = {
                 // Per-retirement-identity drain of the GA10x P2P holds
                 // release_file transferred to KEPT_OWNER: holds stamped
                 // with a closed file's identity drop once no active
@@ -5814,7 +5865,11 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
                 // tree remains at all, every remaining transferred
                 // hold drops. On allocation failure the release is
                 // skipped this pass (the safe direction: holds are
-                // kept, never dropped early).
+                // kept, never dropped early) and the failure is folded
+                // into the return value, so the worker reschedules and
+                // the skipped release is retried instead of stranding
+                // the closed file's holds until unrelated work happens
+                // to run the drain again.
                 let mut live = KernelVec::new();
                 let mut any_kept = false;
                 let mut oom = false;
@@ -5837,8 +5892,11 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
                     );
                 }
                 live.clear_and_free();
-            }
-            removal_pending || pending_unset || flush_retry
+                oom
+            };
+            #[cfg(nv_rs_edu_guest)]
+            let collection_oom = false;
+            drain_retry_needed(removal_pending, pending_unset, flush_retry, collection_oom)
         })
     }
 }
@@ -7913,6 +7971,67 @@ mod tests {
             closed_id
         ));
         pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn drain_retry_needed_includes_collection_oom() {
+        // A failed live-set collection alone must reschedule the worker:
+        // it is the only signal that retries the skipped hold release.
+        assert!(drain_retry_needed(false, false, false, true));
+        assert!(drain_retry_needed(true, false, false, false));
+        assert!(drain_retry_needed(false, true, false, false));
+        assert!(drain_retry_needed(false, false, true, false));
+        assert!(!drain_retry_needed(false, false, false, false));
+    }
+
+    #[test]
+    fn closed_owner_in_use_detects_kept_tree_and_pending_range() {
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = KEPT_OWNER;
+        tree.closed_owner = 77;
+        assert!(closed_owner_in_use(core::slice::from_ref(&tree), &[], 77));
+        assert!(!closed_owner_in_use(core::slice::from_ref(&tree), &[], 78));
+        // An inactive tree no longer carries its identity.
+        tree.active = false;
+        assert!(!closed_owner_in_use(core::slice::from_ref(&tree), &[], 77));
+        // Identity 0 is the live/no-stamp value: never in use.
+        tree.active = true;
+        tree.closed_owner = 0;
+        assert!(!closed_owner_in_use(core::slice::from_ref(&tree), &[], 0));
+
+        let mut range = ManagedRange::empty();
+        range.pending_free = true;
+        range.owner = KEPT_OWNER;
+        range.closed_owner = 88;
+        assert!(closed_owner_in_use(&[], core::slice::from_ref(&range), 88));
+        // A range that is not pending-free carries nothing.
+        range.pending_free = false;
+        assert!(!closed_owner_in_use(&[], core::slice::from_ref(&range), 88));
+    }
+
+    #[test]
+    fn next_closed_owner_with_skips_zero_and_in_use_candidates() {
+        let candidates = [0u16, 5, 6, 7];
+        let mut iter = candidates.into_iter();
+        let id = next_closed_owner_with(|| iter.next().unwrap(), |c| c == 5 || c == 6);
+        assert_eq!(id, 7);
+    }
+
+    #[test]
+    fn next_closed_owner_skips_identity_held_by_kept_tree() {
+        let page_trees = PageTreesTestGuard::lock();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = KEPT_OWNER;
+        tree.closed_owner = 4243;
+        page_trees.push(tree);
+        let saved = NEXT_CLOSED_OWNER.load(core::sync::atomic::Ordering::Relaxed);
+        NEXT_CLOSED_OWNER.store(4243, core::sync::atomic::Ordering::Relaxed);
+        let id = next_closed_owner();
+        NEXT_CLOSED_OWNER.store(saved, core::sync::atomic::Ordering::Relaxed);
+        assert_ne!(id, 0);
+        assert_ne!(id, 4243, "issued an identity still carried by a kept tree");
     }
 
     #[test]
